@@ -293,6 +293,13 @@
     <string name="voice_trigger_mode_toggle">点按切换</string>
     <string name="voice_max_duration_seconds">单段最长录音时长</string>
     <string name="voice_trim_trailing_punct">去掉句末标点</string>
+    <string name="voice_vocab_bias">热词识别偏向强度</string>
+    <string name="voice_vocab_bias_off">关</string>
+    <string name="voice_vocab_bias_light">轻</string>
+    <string name="voice_vocab_bias_standard">标准</string>
+    <string name="voice_vocab_bias_strong">强</string>
+    <string name="voice_vocab_entries">自定义词汇（热词）</string>
+    <string name="voice_vocab_entries_summary">每行一条，支持「正确写法: 易错写法1, 易错写法2」或直接写词条，用于本地热词偏置、确定性替换与智能校对</string>
     <string name="voice_recording_test">录音测试</string>
     <string name="voice_recording_test_hint">按住说话，松开进行识别</string>
     <string name="voice_recording_test_hold">按住说话</string>

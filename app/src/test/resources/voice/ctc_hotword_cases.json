@@ -1,0 +1,416 @@
+{
+  "version": 1,
+  "description": "CTC 热词偏置束搜索与贪心回退的共享用例（macOS Swift 与 Windows C# 两边的测试读同一份）。每帧未列出的 token 分数为 floor；热词直接给 token 序列，偏置参数按 preset 取 CTCPrefixBeamSearch.Parameters 的三档。规则变更须先改 macos/docs/VOCABULARY_SPEC.md；既有用例的期望值不得删改。",
+  "tokens": ["<unk>", "<s>", "</s>", "A", "B", "C", "D", "X", "Y", "Z", "张", "三", "丰", "峰", "<|zh|>", "<|NEUTRAL|>", "<|Speech|>", "<|withitn|>"],
+  "floor": -20.0,
+  "cases": [
+    {
+      "name": "homophone_adopted",
+      "note": "同音替换：原字 0、热词字 −1.2，分差远小于偏置 → 采用热词（②）",
+      "preset": "standard",
+      "hotwords": [["张", "三", "丰"]],
+      "frames": [
+        {"<|zh|>": 0.0},
+        {"<|NEUTRAL|>": 0.0},
+        {"<|Speech|>": 0.0},
+        {"<|withitn|>": 0.0},
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -1.2, "<unk>": -6.0},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["<|zh|>", "<|NEUTRAL|>", "<|Speech|>", "<|withitn|>", "张", "三", "丰"],
+      "expected_hits": 1
+    },
+    {
+      "name": "homophone_no_hotword_control",
+      "note": "对照：热词与本句无关时与贪心一致",
+      "preset": "standard",
+      "hotwords": [["X", "Y", "Z"]],
+      "frames": [
+        {"<|zh|>": 0.0},
+        {"<|NEUTRAL|>": 0.0},
+        {"<|Speech|>": 0.0},
+        {"<|withitn|>": 0.0},
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -1.2, "<unk>": -6.0},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["<|zh|>", "<|NEUTRAL|>", "<|Speech|>", "<|withitn|>", "张", "三", "峰"],
+      "expected_hits": 0
+    },
+    {
+      "name": "gate_blocks_far_token",
+      "note": "声学门限：热词字 −9，超出最强档 G=7 → 不变（③）",
+      "preset": "strong",
+      "hotwords": [["张", "三", "丰"]],
+      "frames": [
+        {"<|zh|>": 0.0},
+        {"<|NEUTRAL|>": 0.0},
+        {"<|Speech|>": 0.0},
+        {"<|withitn|>": 0.0},
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -9.0, "<unk>": -6.0},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["<|zh|>", "<|NEUTRAL|>", "<|Speech|>", "<|withitn|>", "张", "三", "峰"],
+      "expected_hits": 0
+    },
+    {
+      "name": "partial_match_no_leak",
+      "note": "部分匹配：对上 AB 却以 Z 收尾的路径拿不到任何净收益 → 原文 XYZ（④）",
+      "preset": "strong",
+      "hotwords": [["A", "B", "C"]],
+      "frames": [
+        {"X": 0.0, "A": -0.5},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -0.5},
+        {"<unk>": 0.0},
+        {"Z": 0.0},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["X", "Y", "Z"],
+      "expected_hits": 0
+    },
+    {
+      "name": "repeat_needs_blank_absent",
+      "note": "重复 token：两帧连续 A 之间没有 blank，热词 AA 无法成立 → A（⑤）",
+      "preset": "strong",
+      "hotwords": [["A", "A"]],
+      "frames": [
+        {"A": 0.0},
+        {"A": 0.0}
+      ],
+      "expected": ["A"],
+      "expected_hits": 0
+    },
+    {
+      "name": "repeat_needs_blank_present",
+      "note": "重复 token：中间一帧 blank −1，偏置让 A·blank·A 成立 → AA（⑤）",
+      "preset": "strong",
+      "hotwords": [["A", "A"]],
+      "frames": [
+        {"A": 0.0},
+        {"A": 0.0, "<unk>": -1.0},
+        {"A": 0.0}
+      ],
+      "expected": ["A", "A"],
+      "expected_hits": 1
+    },
+    {
+      "name": "repeat_control_greedy",
+      "note": "对照：同一段 logits 无相关热词 → A",
+      "preset": "strong",
+      "hotwords": [["X", "Y"]],
+      "frames": [
+        {"A": 0.0},
+        {"A": 0.0, "<unk>": -1.0},
+        {"A": 0.0}
+      ],
+      "expected": ["A"],
+      "expected_hits": 0
+    },
+    {
+      "name": "leading_tags_greedy_and_mid_special_ignored",
+      "note": "开头标签帧按贪心取值；中途 argmax 是特殊 token 的帧不展开特殊 token（⑥）",
+      "preset": "standard",
+      "hotwords": [["X", "Y"]],
+      "frames": [
+        {"<|zh|>": 0.0},
+        {"<|NEUTRAL|>": 0.0},
+        {"<|Speech|>": 0.0},
+        {"<|withitn|>": 0.0},
+        {"X": 0.0},
+        {"<|Speech|>": 0.0, "Y": -1.0, "<unk>": -0.5},
+        {"Y": 0.0}
+      ],
+      "expected": ["<|zh|>", "<|NEUTRAL|>", "<|Speech|>", "<|withitn|>", "X", "Y"],
+      "expected_hits": 1
+    },
+    {
+      "name": "skip_frames",
+      "note": "跳帧：blank 领先超过 G 的帧只做 blank 扩展，结果与逐帧展开一致（⑦）",
+      "preset": "light",
+      "hotwords": [["张", "三", "丰"]],
+      "frames": [
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"<unk>": 0.0, "三": -8.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"丰": 0.0, "峰": -0.5}
+      ],
+      "expected": ["张", "三", "丰"],
+      "expected_hits": 1
+    },
+    {
+      "name": "tie_lexicographic",
+      "note": "同分：A 与 B 分数完全相同，按 token id 字典序取 A，可复现（⑧）",
+      "preset": "standard",
+      "hotwords": [["X", "Y"]],
+      "frames": [
+        {"A": 0.0, "B": 0.0}
+      ],
+      "expected": ["A"],
+      "expected_hits": 0
+    },
+    {
+      "name": "nested_hotwords",
+      "note": "嵌套：张三 与 张三丰 同时在表，完整匹配 张三 后仍可走到 张三丰",
+      "preset": "standard",
+      "hotwords": [["张", "三"], ["张", "三", "丰"]],
+      "frames": [
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -1.2, "<unk>": -6.0},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["张", "三", "丰"],
+      "expected_hits": 2
+    },
+    {
+      "name": "light_rejects_weak_two_token_word",
+      "note": "两个热词 token 均弱于原文；累计声学损失超过本档奖励，不应拼出热词",
+      "preset": "light",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"X": 0.0, "A": -0.9},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -0.9},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["X", "Y"],
+      "expected_hits": 0
+    },
+    {
+      "name": "light_keeps_close_two_token_word",
+      "note": "近分候选仍能借助热词偏置胜出，防止为压低误触发而失去召回",
+      "preset": "light",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"X": 0.0, "A": -0.5},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -0.5},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["A", "B"],
+      "expected_hits": 1
+    },
+    {
+      "name": "standard_rejects_weak_two_token_word",
+      "note": "两个热词 token 均弱于原文；累计声学损失超过本档奖励，不应拼出热词",
+      "preset": "standard",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"X": 0.0, "A": -1.4},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -1.4},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["X", "Y"],
+      "expected_hits": 0
+    },
+    {
+      "name": "standard_keeps_close_two_token_word",
+      "note": "近分候选仍能借助热词偏置胜出，防止为压低误触发而失去召回",
+      "preset": "standard",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"X": 0.0, "A": -1.0},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -1.0},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["A", "B"],
+      "expected_hits": 1
+    },
+    {
+      "name": "strong_rejects_weak_two_token_word",
+      "note": "两个热词 token 均弱于原文；累计声学损失超过本档奖励，不应拼出热词",
+      "preset": "strong",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"X": 0.0, "A": -1.9},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -1.9},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["X", "Y"],
+      "expected_hits": 0
+    },
+    {
+      "name": "strong_keeps_close_two_token_word",
+      "note": "近分候选仍能借助热词偏置胜出，防止为压低误触发而失去召回",
+      "preset": "strong",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"X": 0.0, "A": -1.5},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -1.5},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["A", "B"],
+      "expected_hits": 1
+    },
+    {
+      "name": "standard_rejects_weak_three_token_word",
+      "note": "三处较弱候选的累计损失超过收敛后的标准档奖励",
+      "preset": "standard",
+      "hotwords": [["A", "B", "C"]],
+      "frames": [
+        {"X": 0.0, "A": -1.4},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -1.4},
+        {"<unk>": 0.0},
+        {"Z": 0.0, "C": -1.4},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["X", "Y", "Z"],
+      "expected_hits": 0
+    },
+    {
+      "name": "standard_rejects_weak_four_token_word",
+      "note": "长热词不得靠四个 token 的累计奖励压过更可信的原文",
+      "preset": "standard",
+      "hotwords": [["A", "B", "C", "D"]],
+      "frames": [
+        {"X": 0.0, "A": -1.4},
+        {"<unk>": 0.0},
+        {"Y": 0.0, "B": -1.4},
+        {"<unk>": 0.0},
+        {"Z": 0.0, "C": -1.4},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "D": -1.4},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["X", "Y", "Z", "峰"],
+      "expected_hits": 0
+    },
+    {
+      "name": "standard_shared_prefix_cannot_buy_weak_tail",
+      "note": "前两个字已确定，也不能用它们的奖励购买门限外的弱尾字",
+      "preset": "standard",
+      "hotwords": [["张", "三", "丰"]],
+      "frames": [
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -3.5},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["张", "三", "峰"],
+      "expected_hits": 0
+    },
+    {
+      "name": "strong_can_recover_tail_rejected_by_standard",
+      "note": "强档保留更高召回：标准档门限外、强档门限内的尾字可采用",
+      "preset": "strong",
+      "hotwords": [["张", "三", "丰"]],
+      "frames": [
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -3.5},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["张", "三", "丰"],
+      "expected_hits": 1
+    },
+    {
+      "name": "strong_shared_prefix_rejects_far_tail",
+      "note": "强档也收紧门限，确定的前缀不能强推明显落后的尾字",
+      "preset": "strong",
+      "hotwords": [["张", "三", "丰"]],
+      "frames": [
+        {"张": 0.0},
+        {"<unk>": 0.0},
+        {"三": 0.0},
+        {"<unk>": 0.0},
+        {"峰": 0.0, "丰": -4.5},
+        {"<unk>": 0.0}
+      ],
+      "expected": ["张", "三", "峰"],
+      "expected_hits": 0
+    },
+    {
+      "name": "standard_does_not_insert_word_over_blank",
+      "note": "blank 占优时，不能仅靠累计热词奖励凭空插入两个弱 token",
+      "preset": "standard",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"<unk>": 0.0, "A": -1.4},
+        {"<unk>": 0.0},
+        {"<unk>": 0.0, "B": -1.4},
+        {"<unk>": 0.0}
+      ],
+      "expected": [],
+      "expected_hits": 0
+    },
+    {
+      "name": "standard_rejects_tail_previously_inside_gate",
+      "note": "旧标准档允许落后 2.8 的尾字进入候选，前三个字的奖励足以让它胜出；新门限保护原尾字",
+      "preset": "standard",
+      "hotwords": [["A", "B", "C", "D"]],
+      "frames": [
+        {"A": 0.0},
+        {"B": 0.0},
+        {"C": 0.0},
+        {"X": 0.0, "D": -2.8}
+      ],
+      "expected": ["A", "B", "C", "X"],
+      "expected_hits": 0
+    },
+    {
+      "name": "blank_led_frames_cannot_create_hotword",
+      "note": "两个候选都在门限内且累计损失小于两字奖励，但所有非标签帧由 blank 领先",
+      "preset": "standard",
+      "hotwords": [["A", "B"]],
+      "frames": [
+        {"<|zh|>": 0.0},
+        {"<unk>": 0.0, "A": -1.0},
+        {"<unk>": 0.0, "B": -1.0}
+      ],
+      "expected": ["<|zh|>"],
+      "expected_hits": 0
+    },
+    {
+      "name": "partial_matches_prune_greedy_but_fall_back",
+      "note": "八条热词首字获得暂存分、挤掉原始 X；下一帧全部失配，回退恢复 XY",
+      "preset": "standard",
+      "hotwords": [["A", "Z"], ["B", "Z"], ["C", "Z"], ["D", "Z"], ["张", "Z"], ["三", "Z"], ["丰", "Z"], ["峰", "Z"]],
+      "frames": [
+        {"X": 0.0, "A": -0.5, "B": -0.55, "C": -0.6, "D": -0.65, "张": -0.7, "三": -0.75, "丰": -0.8, "峰": -0.85},
+        {"Y": 0.0}
+      ],
+      "expected": ["X", "Y"],
+      "expected_hits": 0
+    },
+    {
+      "name": "no_hit_preserves_greedy_even_with_other_speech",
+      "note": "两帧候选 A 的多条 CTC 对齐总分足以改变束搜索结果；无热词命中时仍保留由 blank 隔开的两个 X",
+      "preset": "standard",
+      "hotwords": [["B", "C"]],
+      "frames": [
+        {"X": 0.0},
+        {"<unk>": 0.0, "A": -0.2},
+        {"<unk>": 0.0, "A": -0.2},
+        {"X": 0.0}
+      ],
+      "expected": ["X", "X"],
+      "expected_hits": 0
+    }
+  ]
+}

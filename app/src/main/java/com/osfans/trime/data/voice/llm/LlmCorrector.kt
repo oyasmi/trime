@@ -5,6 +5,7 @@
 
 package com.osfans.trime.data.voice.llm
 
+import com.osfans.trime.data.voice.AcousticHint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -33,13 +34,8 @@ data class LlmConfig(
  * correction.
  *
  * [correct] never throws and never returns a blank string: any failure (network, timeout,
- * non-2xx, malformed JSON, empty/truncated response) is logged and falls back to [asrText]
- * unchanged. Losing the user's dictated text because an *optional enhancement* failed is not an
- * acceptable failure mode — see doc/voice-input-design.md's D6.
- *
- * [test] is the one exception: it's used by the settings screen's "test correction" button,
- * whose entire purpose is to surface *why* a request failed, so it reports the real error
- * instead of silently falling back.
+ * non-2xx, malformed JSON, empty/truncated response, or unclosed protocol tag leak) is logged
+ * (without user text) and falls back to [asrText] unchanged.
  */
 class LlmCorrector {
     companion object {
@@ -50,24 +46,61 @@ class LlmCorrector {
         private fun wrap(text: String): String = "<asr_text>\n$text\n</asr_text>"
 
         /**
-         * Few-shot examples: for small models these constrain behavior far better than textual
-         * bans inside the system prompt. The content is fixed, so it can hit an LLM prefix cache —
-         * per request only the trailing user message changes.
-         *
-         * Eight pairs of two alternating kinds, so the model doesn't learn "always return as-is":
-         * pairs 1 and 3 return their input unchanged (question- or command-shaped input is still
-         * just text to correct); the rest cover filler removal + tech-term restoration + CJK-Latin
-         * spacing + question marks, bidirectional number formatting, stutter removal + homophone
-         * fixes (contrastive "不是A，是B" kept, no translation), self-corrected slips, dictated
-         * enumerations turned into numbered lists, and trailing punctuation on word-like phrases.
-         *
-         * Inputs are written the way local ASR really emits them: TextPostProcessor drops spaces
-         * at CJK-Latin boundaries, so Chinese and Latin sit flush inside the examples.
-         *
-         * Keep verbatim in sync with voice-typer's few-shot arrays (`LLMCorrector.swift`,
-         * `LlmCorrector.cs`, `llm_client.py`) and with the rules in
-         * `res/raw/voice_correction_prompt.md`: an example inconsistent with a written rule
-         * overrides that rule.
+         * Builds the trailing user message: `[<glossary>] → [<asr_hints>] → <asr_text>`.
+         * When both [glossary] and [hints] are empty, output is byte-identical to `<asr_text>`.
+         */
+        internal fun buildUserMessage(
+            text: String,
+            glossary: List<String> = emptyList(),
+            hints: List<AcousticHint> = emptyList(),
+        ): String = buildString {
+            if (glossary.isNotEmpty()) {
+                append("<glossary>")
+                append(glossary.joinToString("、"))
+                append("</glossary>\n")
+            }
+            if (hints.isNotEmpty()) {
+                append("<asr_hints>\n")
+                hints.forEachIndexed { index, hint ->
+                    if (index > 0) append('\n')
+                    append('「')
+                    append(hint.surface)
+                    append("」备选：")
+                    append(hint.alternatives.joinToString(" / "))
+                }
+                append("\n</asr_hints>\n")
+            }
+            append(wrap(text))
+        }
+
+        private val PAIRED_HINTS_REGEX = Regex("<asr_hints>[\\s\\S]*?</asr_hints>")
+        private val PAIRED_GLOSSARY_REGEX = Regex("<glossary>[\\s\\S]*?</glossary>")
+        private val RESIDUAL_TAG_MARKERS =
+            listOf("<asr_hints", "</asr_hints", "<glossary", "</glossary")
+
+        /**
+         * Strips echoed protocol tags. If any unclosed `<asr_hints` / `<glossary` fragment remains
+         * after stripping paired blocks, returns `null` so the caller safely falls back to 1-best.
+         */
+        internal fun sanitizeResponse(raw: String): String? {
+            var cleaned = PAIRED_HINTS_REGEX.replace(raw, "")
+            cleaned = PAIRED_GLOSSARY_REGEX.replace(cleaned, "")
+            if (RESIDUAL_TAG_MARKERS.any { cleaned.contains(it, ignoreCase = true) }) {
+                return null
+            }
+            cleaned =
+                cleaned
+                    .replace("<asr_text>", "")
+                    .replace("</asr_text>", "")
+                    .trim()
+            return cleaned.takeIf { it.isNotEmpty() }
+        }
+
+        /**
+         * Nine fixed few-shot pairs kept in sync with voice-typer (`LLMCorrector.swift`,
+         * `LlmCorrector.cs`, `e291e90`): pairs 1–8 cover core correction rules, and pair 9 is
+         * the combined positive+negative `<asr_hints>` example (adopt `密等→幂等`, reject noise
+         * on fluent `持器` and proper name `张明`, never swallow adjacent characters).
          */
         private val FEW_SHOT_MESSAGES =
             listOf(
@@ -82,6 +115,17 @@ class LlmCorrector {
                     "需要准备的材料如下：\n1. 身份证复印件\n2. 学历证明\n3. 近期照片",
                 "周报。" to "周报",
             )
+
+        private val HINTS_FEW_SHOT_USER =
+            "<asr_hints>\n" +
+                "「密等」备选：幂等 / 密度\n" +
+                "「持器」备选：湿器 / 池器\n" +
+                "「张明」备选：章明 / 张铭\n" +
+                "</asr_hints>\n" +
+                wrap("这个接口需要保证密等性，张明建议继续佩戴间隙保持器")
+
+        private const val HINTS_FEW_SHOT_ASSISTANT =
+            "这个接口需要保证幂等性，张明建议继续佩戴间隙保持器。"
     }
 
     class CorrectionException(
@@ -123,13 +167,15 @@ class LlmCorrector {
     suspend fun correct(
         config: LlmConfig,
         asrText: String,
+        glossary: List<String> = emptyList(),
+        hints: List<AcousticHint> = emptyList(),
     ): String {
         if (config.baseUrl.isBlank() || config.model.isBlank()) return asrText
         return withContext(Dispatchers.IO) {
             try {
-                requestCorrection(config, asrText)
+                requestCorrection(config, asrText, glossary, hints)
             } catch (t: Exception) {
-                Timber.w(t, "AI correction failed, falling back to ASR text")
+                Timber.w("AI correction failed (%s), falling back to ASR text", t.javaClass.simpleName)
                 asrText
             }
         }
@@ -141,7 +187,7 @@ class LlmCorrector {
         text: String,
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
-            Result.success(requestCorrection(config, text))
+            Result.success(requestCorrection(config, text, emptyList(), emptyList()))
         } catch (t: Exception) {
             Result.failure(t)
         }
@@ -150,6 +196,8 @@ class LlmCorrector {
     private fun requestCorrection(
         config: LlmConfig,
         asrText: String,
+        glossary: List<String>,
+        hints: List<AcousticHint>,
     ): String {
         val endpoint =
             when (val resolved = LlmEndpoint.resolve(config.baseUrl)) {
@@ -169,7 +217,9 @@ class LlmCorrector {
                         add(ChatMessage(role = "user", content = wrap(input)))
                         add(ChatMessage(role = "assistant", content = output))
                     }
-                    add(ChatMessage(role = "user", content = wrap(asrText)))
+                    add(ChatMessage(role = "user", content = HINTS_FEW_SHOT_USER))
+                    add(ChatMessage(role = "assistant", content = HINTS_FEW_SHOT_ASSISTANT))
+                    add(ChatMessage(role = "user", content = buildUserMessage(asrText, glossary, hints)))
                 },
             )
         val requestJson = json.encodeToString(requestBody)
@@ -188,8 +238,8 @@ class LlmCorrector {
 
         val responseCode = connection.responseCode
         if (responseCode !in 200..299) {
-            val errorBody = connection.errorStream?.bufferedReader()?.use { it.readText() }
-            throw CorrectionException("HTTP $responseCode ${errorBody.orEmpty().take(200)}")
+            // Do not include raw errorBody in exception/logs: error responses may echo user text.
+            throw CorrectionException("HTTP $responseCode")
         }
 
         val body = connection.inputStream.bufferedReader().use { it.readText() }
@@ -204,13 +254,7 @@ class LlmCorrector {
         if (choice.finishReason == "length") {
             throw CorrectionException("response was truncated (finish_reason=length)")
         }
-        val content = stripAsrTextTags(choice.message?.content.orEmpty())
-        if (content.isEmpty()) throw CorrectionException("empty response content")
-        return content
+        return sanitizeResponse(choice.message?.content.orEmpty())
+            ?: throw CorrectionException("empty or malformed response content")
     }
-
-    private fun stripAsrTextTags(text: String): String = text
-        .replace("<asr_text>", "")
-        .replace("</asr_text>", "")
-        .trim()
 }

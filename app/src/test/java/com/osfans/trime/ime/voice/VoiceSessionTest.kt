@@ -4,8 +4,12 @@
 
 package com.osfans.trime.ime.voice
 
+import com.osfans.trime.data.voice.AcousticHint
 import com.osfans.trime.data.voice.RecognitionEngine
+import com.osfans.trime.data.voice.RecognitionResult
 import com.osfans.trime.data.voice.VoiceModelVariant
+import com.osfans.trime.data.voice.vocab.VocabularyConfig
+import com.osfans.trime.data.voice.vocab.VocabularyEntry
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.CoroutineScope
@@ -66,11 +70,14 @@ private class OffThreadAmplitudeRecorder(
 
 private class FakeEngine(
     private val resultText: String = "识别结果",
+    private val resultHints: List<AcousticHint> = emptyList(),
     private val throwOnDecode: Boolean = false,
 ) : RecognitionEngine {
     var unloadCount = 0
         private set
     var decodeCount = 0
+        private set
+    var decodeWithHintsCount = 0
         private set
 
     override suspend fun decode(
@@ -79,10 +86,24 @@ private class FakeEngine(
         language: String,
         itn: Boolean,
         numThreads: Int,
+        vocabulary: VocabularyConfig,
     ): String {
         decodeCount++
         if (throwOnDecode) throw RuntimeException("boom")
         return resultText
+    }
+
+    override suspend fun decodeWithHints(
+        samples: FloatArray,
+        variant: VoiceModelVariant,
+        language: String,
+        itn: Boolean,
+        numThreads: Int,
+        vocabulary: VocabularyConfig,
+    ): RecognitionResult {
+        decodeWithHintsCount++
+        if (throwOnDecode) throw RuntimeException("boom")
+        return RecognitionResult(resultText, resultHints)
     }
 
     override suspend fun unloadNow() {
@@ -106,6 +127,7 @@ private fun defaultConfig(
     maxDurationMs: Long = 60_000,
     llmEnabled: Boolean = false,
     unloadImmediatelyAfter: Boolean = false,
+    vocabulary: VocabularyConfig = VocabularyConfig.EMPTY,
 ) = VoiceSession.Config(
     variant = VoiceModelVariant.V2024_07_17,
     language = "auto",
@@ -115,6 +137,7 @@ private fun defaultConfig(
     trimTrailingPunct = false,
     llmEnabled = llmEnabled,
     unloadImmediatelyAfter = unloadImmediatelyAfter,
+    vocabulary = vocabulary,
 )
 
 /** Waits (busy-polls briefly) until [predicate] is true or ~2s elapse, for cross-thread state. */
@@ -137,7 +160,7 @@ class VoiceSessionTest :
                         engine = engine,
                         recorder = FakeRecorder(samplesFor(100)),
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = { states += it },
                         onResult = { results += it },
                         onMaxDurationReached = {},
@@ -161,7 +184,7 @@ class VoiceSessionTest :
                         engine = engine,
                         recorder = FakeRecorder(samplesFor(2000)),
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = {},
                         onResult = { results += it },
                         onMaxDurationReached = {},
@@ -187,7 +210,7 @@ class VoiceSessionTest :
                         engine = engine,
                         recorder = FakeRecorder(samplesFor(maxDurationMs)),
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = {},
                         onResult = { results += it },
                         onMaxDurationReached = { maxDurationHits++ },
@@ -213,7 +236,7 @@ class VoiceSessionTest :
                         engine = engine,
                         recorder = recorder,
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = { states += it },
                         onResult = { results += it },
                         onMaxDurationReached = {},
@@ -255,7 +278,7 @@ class VoiceSessionTest :
                         engine = FakeEngine(),
                         recorder = blockingRecorder,
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = { states += it },
                         onResult = {},
                         onMaxDurationReached = {},
@@ -283,7 +306,7 @@ class VoiceSessionTest :
                         engine = FakeEngine(throwOnDecode = true),
                         recorder = FakeRecorder(samplesFor(2000)),
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = { states += it },
                         onResult = { results += it },
                         onMaxDurationReached = {},
@@ -317,7 +340,7 @@ class VoiceSessionTest :
                         engine = FakeEngine(),
                         recorder = throwingRecorder,
                         audioFocus = focus,
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = { states += it },
                         onResult = {},
                         onMaxDurationReached = {},
@@ -341,7 +364,7 @@ class VoiceSessionTest :
                         engine = FakeEngine(),
                         recorder = FakeRecorder(null),
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = { states += it },
                         onResult = {},
                         onMaxDurationReached = {},
@@ -364,7 +387,7 @@ class VoiceSessionTest :
                         engine = engine,
                         recorder = FakeRecorder(samplesFor(2000)),
                         audioFocus = FakeAudioFocus(),
-                        correct = { it },
+                        correct = { text, _, _ -> text },
                         onStateChange = {},
                         onResult = { results += it },
                         onMaxDurationReached = {},
@@ -377,27 +400,50 @@ class VoiceSessionTest :
             }
         }
 
-        "llm correction runs through Correcting and commits the corrected text" {
+        "llm correction runs through Correcting, uses decodeWithHints, reconciles vocab, and commits corrected text" {
             runBlocking {
                 val states = mutableListOf<VoiceSessionState>()
                 val results = mutableListOf<String>()
+                var capturedText = ""
+                var capturedGlossary = emptyList<String>()
+                var capturedHints = emptyList<AcousticHint>()
+                val engine =
+                    FakeEngine(
+                        resultText = "用克劳德做密等测试",
+                        resultHints =
+                        listOf(
+                            AcousticHint("克劳德", listOf("克拉德"), 0.3),
+                            AcousticHint("密等", listOf("幂等"), 0.5),
+                        ),
+                    )
                 val session =
                     VoiceSession(
                         scope = this,
-                        engine = FakeEngine(resultText = "原文"),
+                        engine = engine,
                         recorder = FakeRecorder(samplesFor(2000)),
                         audioFocus = FakeAudioFocus(),
-                        correct = { "校对后" },
+                        correct = { text, glossary, hints ->
+                            capturedText = text
+                            capturedGlossary = glossary
+                            capturedHints = hints
+                            "用 Claude 做幂等测试"
+                        },
                         onStateChange = { states += it },
                         onResult = { results += it },
                         onMaxDurationReached = {},
                     )
 
-                session.start(defaultConfig(llmEnabled = true))
+                val vocab = VocabularyConfig(entries = listOf(VocabularyEntry("Claude", listOf("克劳德"))))
+                session.start(defaultConfig(llmEnabled = true, vocabulary = vocab))
                 awaitUntil { results.isNotEmpty() }
 
-                states.any { it is VoiceSessionState.Correcting && it.asrText == "原文" } shouldBe true
-                results shouldBe listOf("校对后")
+                engine.decodeCount shouldBe 0
+                engine.decodeWithHintsCount shouldBe 1
+                capturedText shouldBe "用Claude做密等测试"
+                capturedGlossary shouldBe listOf("Claude")
+                capturedHints shouldBe listOf(AcousticHint("密等", listOf("幂等"), 0.5))
+                states.any { it is VoiceSessionState.Correcting && it.asrText == "用Claude做密等测试" } shouldBe true
+                results shouldBe listOf("用 Claude 做幂等测试")
             }
         }
 
@@ -421,7 +467,7 @@ class VoiceSessionTest :
                             engine = FakeEngine(),
                             recorder = OffThreadAmplitudeRecorder(samplesFor(2000)),
                             audioFocus = FakeAudioFocus(),
-                            correct = { it },
+                            correct = { text, _, _ -> text },
                             onStateChange = { callbackThreads += currentThread() },
                             onResult = { results += it },
                             onMaxDurationReached = {},

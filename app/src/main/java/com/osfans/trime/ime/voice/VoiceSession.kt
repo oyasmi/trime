@@ -5,10 +5,14 @@
 
 package com.osfans.trime.ime.voice
 
+import com.osfans.trime.data.voice.AcousticHint
 import com.osfans.trime.data.voice.RecognitionEngine
+import com.osfans.trime.data.voice.RecognitionResult
 import com.osfans.trime.data.voice.SenseVoiceEngine
 import com.osfans.trime.data.voice.TextPostProcessor
 import com.osfans.trime.data.voice.VoiceModelVariant
+import com.osfans.trime.data.voice.vocab.VocabularyConfig
+import com.osfans.trime.data.voice.vocab.VocabularyReplacer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -33,7 +37,7 @@ class VoiceSession(
     private val recorder: VoiceRecorder,
     private val audioFocus: AudioFocusController,
     /** Must never throw and must never return a blank string — see `LlmCorrector` for why. */
-    private val correct: suspend (String) -> String,
+    private val correct: suspend (text: String, glossary: List<String>, hints: List<AcousticHint>) -> String,
     private val onStateChange: (VoiceSessionState) -> Unit,
     /** Final text to commit. Never called with a blank string. */
     private val onResult: (String) -> Unit,
@@ -48,6 +52,7 @@ class VoiceSession(
         val trimTrailingPunct: Boolean,
         val llmEnabled: Boolean,
         val unloadImmediatelyAfter: Boolean,
+        val vocabulary: VocabularyConfig = VocabularyConfig.EMPTY,
     )
 
     /** Why a recording was discarded without ever reaching recognition. Internal to this class. */
@@ -195,10 +200,30 @@ class VoiceSession(
         config: Config,
     ) {
         setState(VoiceSessionState.Recognizing)
-        val asrText =
+        val recognition =
             withTimeoutOrNull(RECOGNIZE_TIMEOUT_MS) {
                 try {
-                    engine.decode(samples, config.variant, config.language, config.itn, config.numThreads)
+                    if (config.llmEnabled) {
+                        engine.decodeWithHints(
+                            samples = samples,
+                            variant = config.variant,
+                            language = config.language,
+                            itn = config.itn,
+                            numThreads = config.numThreads,
+                            vocabulary = config.vocabulary,
+                        )
+                    } else {
+                        RecognitionResult(
+                            engine.decode(
+                                samples = samples,
+                                variant = config.variant,
+                                language = config.language,
+                                itn = config.itn,
+                                numThreads = config.numThreads,
+                                vocabulary = config.vocabulary,
+                            ),
+                        )
+                    }
                 } catch (t: Exception) {
                     Timber.w(t, "Voice recognition failed")
                     null
@@ -206,25 +231,35 @@ class VoiceSession(
             }
         if (config.unloadImmediatelyAfter) engine.unloadNow()
 
-        if (asrText == null) {
+        if (recognition == null) {
             setState(VoiceSessionState.Error(ErrorReason.EngineFailure))
             setState(VoiceSessionState.Idle)
             return
         }
 
-        val cleaned = TextPostProcessor.process(asrText, config.trimTrailingPunct)
+        val cleaned = TextPostProcessor.process(recognition.text, config.trimTrailingPunct)
         if (cleaned.isEmpty()) {
             setState(VoiceSessionState.Error(ErrorReason.NothingRecognized))
             setState(VoiceSessionState.Idle)
             return
         }
 
+        val replacer = VocabularyReplacer(config.vocabulary)
+        val replaced = replacer.apply(cleaned)
+
         val finalText =
             if (config.llmEnabled) {
-                setState(VoiceSessionState.Correcting(cleaned))
-                correct(cleaned)
+                val reconciled = replacer.reconcileHints(recognition.hints, replaced)
+                Timber.d(
+                    "Voice recognition ready for LLM: hints=%d dropped_by_vocab=%d glossary=%d",
+                    reconciled.active.size,
+                    reconciled.droppedByVocab,
+                    replacer.terms.size,
+                )
+                setState(VoiceSessionState.Correcting(replaced))
+                correct(replaced, replacer.terms, reconciled.active)
             } else {
-                cleaned
+                replaced
             }
 
         setState(VoiceSessionState.Idle)

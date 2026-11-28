@@ -96,13 +96,35 @@ class LlmCorrectorTest :
                 }
             }
             val messages = Json.parseToJsonElement(capturedBody!!).jsonObject["messages"]!!.jsonArray
-            // system + 8 fixed few-shot pairs (a cacheable prefix) + the actual user text
-            messages.size shouldBe 18
+            // system + 9 fixed few-shot pairs (a cacheable prefix) + the actual user text
+            messages.size shouldBe 20
             messages.first().jsonObject["role"]!!.jsonPrimitive.content shouldBe "system"
             messages.first().jsonObject["content"]!!.jsonPrimitive.content shouldBe "correct the text"
             messages[4].jsonObject["content"]!!.jsonPrimitive.content shouldBe "Redis 的缓存过期时间配置好了吗？"
             messages.last().jsonObject["role"]!!.jsonPrimitive.content shouldBe "user"
             messages.last().jsonObject["content"]!!.jsonPrimitive.content shouldBe "<asr_text>\n$asrText\n</asr_text>"
+        }
+
+        "formats <glossary> and <asr_hints> before <asr_text> when present" {
+            val msg =
+                LlmCorrector.buildUserMessage(
+                    text = "这个接口需要保证密等性",
+                    glossary = listOf("Trime", "SenseVoice"),
+                    hints =
+                    listOf(
+                        com.osfans.trime.data.voice.AcousticHint("密等", listOf("幂等", "密度"), 0.4),
+                    ),
+                )
+            msg shouldBe
+                "<glossary>Trime、SenseVoice</glossary>\n" +
+                "<asr_hints>\n「密等」备选：幂等 / 密度\n</asr_hints>\n" +
+                "<asr_text>\n这个接口需要保证密等性\n</asr_text>"
+        }
+
+        "strips echoed paired <asr_hints> and <glossary> blocks and falls back on unclosed tag leak" {
+            LlmCorrector.sanitizeResponse("<asr_hints>\n「密等」备选：幂等\n</asr_hints>\n<asr_text>幂等性</asr_text>") shouldBe "幂等性"
+            LlmCorrector.sanitizeResponse("<glossary>Trime</glossary>你好") shouldBe "你好"
+            LlmCorrector.sanitizeResponse("前半句<asr_hints>未闭合") shouldBe null
         }
 
         "strips echoed <asr_text> tags from the response" {

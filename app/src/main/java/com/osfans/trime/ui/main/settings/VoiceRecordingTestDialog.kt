@@ -15,8 +15,12 @@ import androidx.lifecycle.LifecycleCoroutineScope
 import com.osfans.trime.R
 import com.osfans.trime.data.voice.SenseVoiceEngine
 import com.osfans.trime.data.voice.TextPostProcessor
+import com.osfans.trime.data.voice.VoiceCorrectionPrompt
 import com.osfans.trime.data.voice.VoiceModelManager
 import com.osfans.trime.data.voice.VoicePrefs
+import com.osfans.trime.data.voice.llm.LlmConfig
+import com.osfans.trime.data.voice.llm.LlmCorrector
+import com.osfans.trime.data.voice.vocab.VocabularyReplacer
 import com.osfans.trime.ime.voice.AudioRecorder
 import kotlinx.coroutines.launch
 import splitties.dimensions.dp
@@ -70,26 +74,70 @@ object VoiceRecordingTestDialog {
                         }
                         statusView.text = context.getString(R.string.voice_state_recognizing)
                         val loadStartedAt = System.currentTimeMillis()
-                        val text =
+                        val vocabulary = prefs.vocabularyConfig()
+                        val result =
                             try {
-                                engine.decode(
-                                    samples,
-                                    variant,
-                                    prefs.language.getValue().code,
-                                    prefs.itn.getValue(),
-                                    prefs.numThreads.getValue(),
+                                engine.decodeWithHints(
+                                    samples = samples,
+                                    variant = variant,
+                                    language = prefs.language.getValue().code,
+                                    itn = prefs.itn.getValue(),
+                                    numThreads = prefs.numThreads.getValue(),
+                                    vocabulary = vocabulary,
                                 )
                             } catch (t: Exception) {
                                 statusView.text = context.getString(R.string.voice_engine_error, t.message ?: "?")
                                 return@launch
                             }
                         val finishedAt = System.currentTimeMillis()
-                        val cleaned = TextPostProcessor.process(text, prefs.trimTrailingPunct.getValue())
+                        val cleaned = TextPostProcessor.process(result.text, prefs.trimTrailingPunct.getValue())
+                        val replacer = VocabularyReplacer(vocabulary)
+                        val replaced = replacer.apply(cleaned)
+                        val reconciled = replacer.reconcileHints(result.hints, replaced)
                         val loadAndInferMs = finishedAt - loadStartedAt
                         val recordMs = loadStartedAt - recordStartedAt
+
+                        val llmEnabled = prefs.llmEnabled.getValue() && prefs.llmBaseUrl.getValue().isNotBlank()
+                        var correctedText: String? = null
+                        var llmMs = 0L
+                        if (llmEnabled && replaced.isNotEmpty()) {
+                            statusView.text = context.getString(R.string.voice_state_correcting)
+                            val llmStart = System.currentTimeMillis()
+                            val llmConfig =
+                                LlmConfig(
+                                    baseUrl = prefs.llmBaseUrl.getValue(),
+                                    apiKey = prefs.llmApiKey.getValue(),
+                                    model = prefs.llmModel.getValue(),
+                                    temperature = prefs.llmTemperature,
+                                    maxTokens = LlmCorrector.DEFAULT_MAX_TOKENS,
+                                    timeoutSeconds = prefs.llmTimeoutSeconds.getValue(),
+                                    systemPrompt = VoiceCorrectionPrompt.resolve(context, prefs.llmPromptOverride.getValue()),
+                                )
+                            correctedText = LlmCorrector().correct(llmConfig, replaced, replacer.terms, reconciled.active)
+                            llmMs = System.currentTimeMillis() - llmStart
+                        }
+
                         statusView.text =
                             buildString {
-                                append(if (cleaned.isEmpty()) "(空)" else cleaned)
+                                append("ASR: ")
+                                append(if (replaced.isEmpty()) "(空)" else replaced)
+                                if (reconciled.active.isNotEmpty()) {
+                                    append("\nHints (")
+                                    append(reconciled.active.size)
+                                    append("):")
+                                    for (hint in reconciled.active) {
+                                        append("\n  「")
+                                        append(hint.surface)
+                                        append("」→ ")
+                                        append(hint.alternatives.joinToString(" / "))
+                                    }
+                                }
+                                if (correctedText != null) {
+                                    append("\nLLM (")
+                                    append(llmMs)
+                                    append(" ms): ")
+                                    append(correctedText)
+                                }
                                 append('\n')
                                 append(context.getString(R.string.voice_recording_test_infer_ms, loadAndInferMs))
                                 append(" (+")

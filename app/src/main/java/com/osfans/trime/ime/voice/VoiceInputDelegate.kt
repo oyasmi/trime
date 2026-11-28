@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.AppPrefs
+import com.osfans.trime.data.voice.AcousticHint
 import com.osfans.trime.data.voice.SenseVoiceEngine
 import com.osfans.trime.data.voice.VoiceCorrectionPrompt
 import com.osfans.trime.data.voice.VoiceModelManager
@@ -194,9 +195,14 @@ class VoiceInputDelegate(
         trimTrailingPunct = prefs.trimTrailingPunct.getValue(),
         llmEnabled = prefs.llmEnabled.getValue(),
         unloadImmediatelyAfter = prefs.keepAliveMinutes.getValue() == 0,
+        vocabulary = prefs.vocabularyConfig(),
     )
 
-    private suspend fun correct(text: String): String {
+    private suspend fun correct(
+        text: String,
+        glossary: List<String>,
+        hints: List<AcousticHint>,
+    ): String {
         val config =
             LlmConfig(
                 baseUrl = prefs.llmBaseUrl.getValue(),
@@ -207,7 +213,7 @@ class VoiceInputDelegate(
                 timeoutSeconds = prefs.llmTimeoutSeconds.getValue(),
                 systemPrompt = VoiceCorrectionPrompt.resolve(context, prefs.llmPromptOverride.getValue()),
             )
-        return llmCorrector.correct(config, text)
+        return llmCorrector.correct(config, text, glossary, hints)
     }
 
     private fun commit(text: String) {

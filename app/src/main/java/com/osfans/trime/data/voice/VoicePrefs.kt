@@ -8,6 +8,8 @@ package com.osfans.trime.data.voice
 import android.content.SharedPreferences
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.PreferenceDelegateOwner
+import com.osfans.trime.data.voice.vocab.VocabularyConfig
+import com.osfans.trime.data.voice.vocab.VoiceVocabularyBias
 
 /**
  * Preferences for the built-in local voice input feature (SenseVoice + optional AI correction).
@@ -29,6 +31,8 @@ class VoicePrefs(
         const val TRIGGER_MODE = "voice__trigger_mode"
         const val MAX_DURATION_SECONDS = "voice__max_duration_seconds"
         const val TRIM_TRAILING_PUNCT = "voice__trim_trailing_punct"
+        const val VOCAB_BIAS = "voice__vocab_bias"
+        const val VOCAB_ENTRIES = "voice__vocab_entries"
         const val LLM_ENABLED = "voice__llm_enabled"
         const val LLM_BASE_URL = "voice__llm_base_url"
         const val LLM_API_KEY = "voice__llm_api_key"
@@ -113,6 +117,21 @@ class VoicePrefs(
         false,
         enableUiOn = { enabled.getValue() },
     )
+
+    /** Hotword biasing strength: defaults to STANDARD (enabled by default). */
+    val vocabBias = enum(R.string.voice_vocab_bias, VOCAB_BIAS, VoiceVocabularyBias.STANDARD) {
+        enabled.getValue()
+    }
+
+    /** Multi-line custom vocabulary (`Term` or `Term: alias1, alias2` per line). */
+    val vocabEntries = editText(
+        R.string.voice_vocab_entries,
+        VOCAB_ENTRIES,
+        "",
+        R.string.voice_vocab_entries_summary,
+    ) { enabled.getValue() }
+
+    fun vocabularyConfig(): VocabularyConfig = VocabularyConfig.parseText(vocabEntries.getValue(), vocabBias.getValue())
 
     /** AI correction: off by default. Off means zero network requests, ever (see G6). */
     val llmEnabled = switch(

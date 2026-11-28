@@ -1,0 +1,7 @@
+{
+  "n_samples": 10080,
+  "fbank_frames": 61,
+  "fbank_dim": 80,
+  "lfr_frames": 11,
+  "lfr_dim": 560
+}

@@ -30,7 +30,7 @@ object TextPostProcessor {
         raw: String,
         trimTrailingPunctuation: Boolean,
     ): String {
-        var text = raw.replace(TAG_REGEX, "")
+        var text = raw.replace('\u2581', ' ').replace(TAG_REGEX, "")
         text = collapseWhitespaceAroundCjk(text)
         text = text.trim()
         if (!containsAnyLetterOrDigitOrCjk(text)) return ""
