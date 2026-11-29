@@ -299,7 +299,15 @@
     <string name="voice_vocab_bias_standard">标准</string>
     <string name="voice_vocab_bias_strong">强</string>
     <string name="voice_vocab_entries">自定义词汇（热词）</string>
-    <string name="voice_vocab_entries_summary">每行一条，支持「正确写法: 易错写法1, 易错写法2」或直接写词条，用于本地热词偏置、确定性替换与智能校对</string>
+    <string name="voice_vocab_summary_empty">未配置（点击添加热词）</string>
+    <string name="voice_vocab_summary_count">已配置 %1$d 条：%2$s</string>
+    <string name="voice_vocab_dialog_hint">用于本地热词偏置、确定性替换与智能校对；多个「听起来像」可用逗号或顿号隔开。</string>
+    <string name="voice_vocab_col_term">正确写法</string>
+    <string name="voice_vocab_col_aliases">听起来像（可选）</string>
+    <string name="voice_vocab_term_hint">如 Claude</string>
+    <string name="voice_vocab_aliases_hint">如 克劳德</string>
+    <string name="voice_vocab_add_row">+ 添加一行</string>
+    <string name="voice_vocab_delete_row">删除此行</string>
     <string name="voice_recording_test">录音测试</string>
     <string name="voice_recording_test_hint">按住说话，松开进行识别</string>
     <string name="voice_recording_test_hold">按住说话</string>

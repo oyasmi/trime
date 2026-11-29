@@ -24,11 +24,21 @@ import kotlinx.coroutines.launch
 class VoiceInputSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultInstance().voice) {
     private val prefs = AppPrefs.defaultInstance().voice
     private var modelPref: Preference? = null
+    private var vocabPref: Preference? = null
     private var downloadWork: WorkInfo? = null
 
     override fun onPreferenceUiCreated(screen: PreferenceScreen) {
         screen.findPreference<Preference>(prefs.llmApiKey.key)?.summaryProvider =
             Preference.SummaryProvider<Preference> { maskApiKey(prefs.llmApiKey.getValue()) }
+
+        vocabPref =
+            screen.findPreference<Preference>(prefs.vocabEntries.key)?.apply {
+                setOnPreferenceClickListener {
+                    VoiceVocabularyDialog.show(requireContext(), prefs) { refreshVocabSummary() }
+                    true
+                }
+            }
+        refreshVocabSummary()
 
         modelPref =
             Preference(screen.context).apply {
@@ -53,6 +63,7 @@ class VoiceInputSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultIn
     override fun onStart() {
         super.onStart()
         refreshModelSummary()
+        refreshVocabSummary()
     }
 
     override fun onViewCreated(
@@ -77,6 +88,11 @@ class VoiceInputSettingsFragment : PreferenceDelegateFragment(AppPrefs.defaultIn
         if (!isAdded) return
         val state = VoiceModelManager.statusOf(requireContext(), prefs.modelVariant.getValue(), downloadWork)
         modelPref?.summary = VoiceModelDialog.describeStatus(requireContext(), state)
+    }
+
+    private fun refreshVocabSummary() {
+        if (!isAdded) return
+        vocabPref?.summary = VoiceVocabularyDialog.describeSummary(requireContext(), prefs.vocabularyConfig())
     }
 
     private fun maskApiKey(key: String): String {

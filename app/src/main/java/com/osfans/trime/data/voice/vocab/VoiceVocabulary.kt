@@ -74,6 +74,15 @@ data class VocabularyConfig(
         return VocabularyConfig(bias = bias, entries = cleaned)
     }
 
+    /** Serializes entries back into the canonical one-entry-per-line text format. */
+    fun toText(): String = entries.joinToString("\n") { entry ->
+        if (entry.aliases.isEmpty()) {
+            entry.term
+        } else {
+            "${entry.term}: ${entry.aliases.joinToString(", ")}"
+        }
+    }
+
     companion object {
         const val MAX_ENTRIES = 200
         const val MAX_ALIASES_PER_ENTRY = 10

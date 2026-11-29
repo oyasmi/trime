@@ -300,7 +300,15 @@
     <string name="voice_vocab_bias_standard">Standard</string>
     <string name="voice_vocab_bias_strong">Strong</string>
     <string name="voice_vocab_entries">Custom vocabulary (hotwords)</string>
-    <string name="voice_vocab_entries_summary">One entry per line, e.g. \"Claude: 克劳德\" or \"Trime\". Used for local hotword biasing, replacement, and AI correction.</string>
+    <string name="voice_vocab_summary_empty">None configured (tap to add hotwords)</string>
+    <string name="voice_vocab_summary_count">%1$d entries: %2$s</string>
+    <string name="voice_vocab_dialog_hint">Used for local hotword biasing, replacement, and AI correction. Separate multiple aliases with commas.</string>
+    <string name="voice_vocab_col_term">Term</string>
+    <string name="voice_vocab_col_aliases">Sounds like (optional)</string>
+    <string name="voice_vocab_term_hint">e.g. Claude</string>
+    <string name="voice_vocab_aliases_hint">e.g. 克劳德</string>
+    <string name="voice_vocab_add_row">+ Add entry</string>
+    <string name="voice_vocab_delete_row">Remove entry</string>
     <string name="voice_recording_test">Recording test</string>
     <string name="voice_recording_test_hint">Hold to talk, release to recognize.</string>
     <string name="voice_recording_test_hold">Hold to talk</string>

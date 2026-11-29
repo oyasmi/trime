@@ -102,6 +102,7 @@ class VocabularyReplacerTest :
                     VocabularyEntry("Trime", listOf("同文", "小企鹅")),
                     VocabularyEntry("VoiceTyper", emptyList()),
                 )
+            VocabularyConfig.parseText(parsed.toText(), bias = VoiceVocabularyBias.STANDARD) shouldBe parsed
         }
 
         "linear NFA handles pathological alternating hyphen pattern without backtracking hang" {

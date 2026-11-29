@@ -123,13 +123,13 @@ class VoicePrefs(
         enabled.getValue()
     }
 
-    /** Multi-line custom vocabulary (`Term` or `Term: alias1, alias2` per line). */
-    val vocabEntries = editText(
+    /** Custom vocabulary stored as canonical multi-line text; edited via [VoiceVocabularyDialog]. */
+    val vocabEntries = string(
         R.string.voice_vocab_entries,
         VOCAB_ENTRIES,
         "",
-        R.string.voice_vocab_entries_summary,
-    ) { enabled.getValue() }
+        enableUiOn = { enabled.getValue() },
+    )
 
     fun vocabularyConfig(): VocabularyConfig = VocabularyConfig.parseText(vocabEntries.getValue(), vocabBias.getValue())
 
