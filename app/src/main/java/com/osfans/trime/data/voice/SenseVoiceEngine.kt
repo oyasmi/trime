@@ -20,11 +20,16 @@ import com.osfans.trime.data.voice.asr.hotword.CtcPrefixBeamSearch
 import com.osfans.trime.data.voice.asr.hotword.HotwordCompiler
 import com.osfans.trime.data.voice.asr.hotword.TokenTrie
 import com.osfans.trime.data.voice.vocab.VocabularyConfig
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -76,7 +81,20 @@ interface RecognitionEngine {
         vocabulary: VocabularyConfig = VocabularyConfig.EMPTY,
     ): RecognitionResult = RecognitionResult(decode(samples, variant, language, itn, numThreads, vocabulary))
 
+    /** Optional preload hook (invoked during recording so model load overlaps speech). */
+    suspend fun preload(
+        variant: VoiceModelVariant,
+        language: String,
+        itn: Boolean,
+        numThreads: Int,
+    ) = Unit
+
     suspend fun unloadNow()
+
+    /** Event-driven idle unload scheduling (`>0` delay minutes, `0` immediate, `<0` keep resident). */
+    fun scheduleIdleUnload(minutes: Int) = Unit
+
+    fun cancelScheduledUnload() = Unit
 }
 
 /**
@@ -110,6 +128,10 @@ class SenseVoiceEngine(
     private data class LoadedKey(
         val variant: VoiceModelVariant,
         val numThreads: Int,
+        val modelLastModified: Long,
+        val modelLength: Long,
+        val tokensLastModified: Long,
+        val tokensLength: Long,
     )
 
     private data class ModelMetadata(
@@ -189,24 +211,29 @@ class SenseVoiceEngine(
         }
     }
 
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mutex = Mutex()
+    private val unloadLock = Any()
+    private var idleUnloadJob: Job? = null
     private val _state = MutableStateFlow<State>(State.Unloaded)
     val state: StateFlow<State> = _state.asStateFlow()
 
     private var loaded: LoadedModel? = null
 
-    @Volatile
-    private var lastUseAtMs: Long = System.currentTimeMillis()
-
     /** Preloads the engine so the first [decode] call doesn't pay the model-load cost. */
-    suspend fun preload(
+    override suspend fun preload(
         variant: VoiceModelVariant,
         @Suppress("UNUSED_PARAMETER") language: String,
         @Suppress("UNUSED_PARAMETER") itn: Boolean,
         numThreads: Int,
-    ) = withContext(Dispatchers.Default) {
-        mutex.withLock { ensureLoadedLocked(variant, numThreads) }
-        Unit
+    ) {
+        cancelScheduledUnload()
+        // Run on engineScope so caller cancellation unblocks immediately while mutex protects ORT.
+        engineScope
+            .async {
+                mutex.withLock { ensureLoadedLocked(variant, numThreads) }
+                Unit
+            }.await()
     }
 
     override suspend fun decode(
@@ -244,6 +271,7 @@ class SenseVoiceEngine(
     )
 
     override suspend fun unloadNow() {
+        cancelScheduledUnload()
         withContext(Dispatchers.Default) {
             mutex.withLock {
                 loaded?.close()
@@ -253,21 +281,28 @@ class SenseVoiceEngine(
         }
     }
 
-    suspend fun runIdleUnloadLoop(minutesProvider: () -> Int) {
-        val pollIntervalMs = 30_000L
-        while (true) {
-            val minutes = minutesProvider()
-            if (minutes <= 0) {
-                delay(pollIntervalMs)
-                continue
-            }
-            val remaining = minutes * 60_000L - (System.currentTimeMillis() - lastUseAtMs)
-            if (remaining <= 0) {
-                unloadNow()
-                delay(pollIntervalMs)
-            } else {
-                delay(remaining.coerceAtMost(pollIntervalMs))
-            }
+    override fun cancelScheduledUnload() {
+        synchronized(unloadLock) {
+            idleUnloadJob?.cancel()
+            idleUnloadJob = null
+        }
+    }
+
+    override fun scheduleIdleUnload(minutes: Int) {
+        synchronized(unloadLock) {
+            idleUnloadJob?.cancel()
+            idleUnloadJob =
+                when {
+                    minutes < 0 -> null
+
+                    minutes == 0 -> engineScope.launch { unloadNow() }
+
+                    else ->
+                        engineScope.launch {
+                            delay(minutes * 60_000L)
+                            unloadNow()
+                        }
+                }
         }
     }
 
@@ -279,79 +314,89 @@ class SenseVoiceEngine(
         numThreads: Int,
         vocabulary: VocabularyConfig,
         collectHints: Boolean,
-    ): RecognitionResult = withContext(Dispatchers.Default) {
-        mutex.withLock {
-            if (samples.size < FbankFrontend.MINIMUM_SAMPLES) {
-                return@withLock RecognitionResult("")
-            }
-            val model = ensureLoadedLocked(variant, numThreads)
-            val meta = model.metadata
-
-            val fbank = model.frontend.computeFlat(samples, scaleToInt16 = !meta.normalizeSamples)
-            if (fbank.frameCount <= 0) return@withLock RecognitionResult("")
-
-            val lfr =
-                LfrCmvn.applyFlat(
-                    fbank = fbank.data,
-                    frameCount = fbank.frameCount,
-                    melDim = fbank.melDim,
-                    windowSize = meta.lfrWindowSize,
-                    windowShift = meta.lfrWindowShift,
-                    cmvn = meta.cmvn,
-                )
-            if (lfr.frameCount <= 0) return@withLock RecognitionResult("")
-
-            val langId = meta.lang2Id[language] ?: meta.lang2Id["auto"] ?: 0
-            val textNormId = if (itn) meta.withItnId else meta.withoutItnId
-
-            val env = OrtEnvironment.getEnvironment()
-            val featTensor =
-                OnnxTensor.createTensor(
-                    env,
-                    FloatBuffer.wrap(lfr.data),
-                    longArrayOf(1L, lfr.frameCount.toLong(), lfr.featureDim.toLong()),
-                )
-            val lenTensor = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(lfr.frameCount)), longArrayOf(1L))
-            val langTensor = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(langId)), longArrayOf(1L))
-            val normTensor = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(textNormId)), longArrayOf(1L))
-
-            val inputs =
-                mapOf(
-                    meta.inputFeatName to featTensor,
-                    meta.inputLenName to lenTensor,
-                    meta.inputLangName to langTensor,
-                    meta.inputTextNormName to normTensor,
-                )
-
-            try {
-                model.session.run(inputs, setOf(meta.outputLogitsName)).use { result ->
-                    val logitsTensor =
-                        result.get(meta.outputLogitsName).orElse(null) as? OnnxTensor
-                            ?: throw DecodeException("Missing output tensor ${meta.outputLogitsName}")
-                    val shape = logitsTensor.info.shape
-                    if (shape.size != 3 || shape[0] != 1L) {
-                        throw DecodeException("Unexpected logits shape: ${shape.contentToString()}")
+    ): RecognitionResult {
+        cancelScheduledUnload()
+        // Run native ORT inference in engineScope so caller timeout/cancellation can exit
+        // immediately without prematurely closing OrtSession or allowing concurrent native access.
+        return engineScope
+            .async {
+                mutex.withLock {
+                    if (samples.size < FbankFrontend.MINIMUM_SAMPLES) {
+                        return@withLock RecognitionResult("")
                     }
-                    val numOutFrames = shape[1].toInt()
-                    val vocabSize = shape[2].toInt()
-                    val logitsBuffer = logitsTensor.floatBuffer
+                    val model = ensureLoadedLocked(variant, numThreads)
+                    val meta = model.metadata
 
-                    decodeFromLogits(
-                        model = model,
-                        logits = logitsBuffer,
-                        numOutFrames = numOutFrames,
-                        vocabSize = vocabSize,
-                        vocabulary = vocabulary,
-                        collectHints = collectHints,
-                    )
+                    val fbank = model.frontend.computeFlat(samples, scaleToInt16 = !meta.normalizeSamples)
+                    if (fbank.frameCount <= 0) return@withLock RecognitionResult("")
+
+                    val lfr =
+                        LfrCmvn.applyFlat(
+                            fbank = fbank.data,
+                            frameCount = fbank.frameCount,
+                            melDim = fbank.melDim,
+                            windowSize = meta.lfrWindowSize,
+                            windowShift = meta.lfrWindowShift,
+                            cmvn = meta.cmvn,
+                        )
+                    if (lfr.frameCount <= 0) return@withLock RecognitionResult("")
+
+                    val langId = meta.lang2Id[language] ?: meta.lang2Id["auto"] ?: 0
+                    val textNormId = if (itn) meta.withItnId else meta.withoutItnId
+
+                    val env = OrtEnvironment.getEnvironment()
+                    var featTensor: OnnxTensor? = null
+                    var lenTensor: OnnxTensor? = null
+                    var langTensor: OnnxTensor? = null
+                    var normTensor: OnnxTensor? = null
+                    try {
+                        featTensor =
+                            OnnxTensor.createTensor(
+                                env,
+                                FloatBuffer.wrap(lfr.data),
+                                longArrayOf(1L, lfr.frameCount.toLong(), lfr.featureDim.toLong()),
+                            )
+                        lenTensor = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(lfr.frameCount)), longArrayOf(1L))
+                        langTensor = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(langId)), longArrayOf(1L))
+                        normTensor = OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(textNormId)), longArrayOf(1L))
+
+                        val inputs =
+                            mapOf(
+                                meta.inputFeatName to featTensor,
+                                meta.inputLenName to lenTensor,
+                                meta.inputLangName to langTensor,
+                                meta.inputTextNormName to normTensor,
+                            )
+
+                        model.session.run(inputs, setOf(meta.outputLogitsName)).use { result ->
+                            val logitsTensor =
+                                result.get(meta.outputLogitsName).orElse(null) as? OnnxTensor
+                                    ?: throw DecodeException("Missing output tensor ${meta.outputLogitsName}")
+                            val shape = logitsTensor.info.shape
+                            if (shape.size != 3 || shape[0] != 1L) {
+                                throw DecodeException("Unexpected logits shape: ${shape.contentToString()}")
+                            }
+                            val numOutFrames = shape[1].toInt()
+                            val vocabSize = shape[2].toInt()
+                            val logitsBuffer = logitsTensor.floatBuffer
+
+                            decodeFromLogits(
+                                model = model,
+                                logits = logitsBuffer,
+                                numOutFrames = numOutFrames,
+                                vocabSize = vocabSize,
+                                vocabulary = vocabulary,
+                                collectHints = collectHints,
+                            )
+                        }
+                    } finally {
+                        runCatching { featTensor?.close() }
+                        runCatching { lenTensor?.close() }
+                        runCatching { langTensor?.close() }
+                        runCatching { normTensor?.close() }
+                    }
                 }
-            } finally {
-                featTensor.close()
-                lenTensor.close()
-                langTensor.close()
-                normTensor.close()
-            }
-        }
+            }.await()
     }
 
     private fun decodeFromLogits(
@@ -364,47 +409,63 @@ class SenseVoiceEngine(
     ): RecognitionResult {
         val tokens = model.tokens
         val hotword = model.ensureHotwordGraph(vocabulary)
+        var nonBlankMaxima: FloatArray? = null
 
         if (hotword != null) {
             val (graph, params) = hotword
             val classes = model.tokenClasses!!
             val beamResult =
                 try {
-                    CtcPrefixBeamSearch.decode(logits, numOutFrames, vocabSize, graph, classes, params)
+                    CtcPrefixBeamSearch.decode(
+                        logits = logits,
+                        numFrames = numOutFrames,
+                        vocabSize = vocabSize,
+                        graph = graph,
+                        classes = classes,
+                        parameters = params,
+                        computeGreedyOnMiss = !collectHints,
+                    )
                 } catch (t: Exception) {
                     Timber.w(t, "Hotword beam search failed, falling back to greedy")
                     null
                 }
-            if (beamResult != null && beamResult.hotwordHits > 0) {
-                val rawText = CtcDecoder.tokensToRawText(beamResult.tokens, tokens)
-                if (!collectHints) return RecognitionResult(rawText)
-                val hints =
-                    extractHintsSafely(
-                        logits = logits,
-                        numOutFrames = numOutFrames,
-                        vocabSize = vocabSize,
-                        aligned =
-                        AcousticHintExtractor.forcedAlign(
+            if (beamResult != null) {
+                if (beamResult.hotwordHits > 0) {
+                    val rawText = CtcDecoder.tokensToRawText(beamResult.tokens, tokens)
+                    if (!collectHints) return RecognitionResult(rawText)
+                    val hints =
+                        extractHintsSafely(
                             logits = logits,
-                            numFrames = numOutFrames,
+                            numOutFrames = numOutFrames,
                             vocabSize = vocabSize,
-                            tokens = beamResult.tokens,
-                            tokenStrings = tokens,
-                            graph = graph,
-                        ),
-                        fullText = TextPostProcessor.process(rawText, trimTrailingPunctuation = false),
-                        metadata = model.ensureHintMetadata(),
-                    )
-                return RecognitionResult(rawText, hints)
+                            aligned =
+                            AcousticHintExtractor.forcedAlign(
+                                logits = logits,
+                                numFrames = numOutFrames,
+                                vocabSize = vocabSize,
+                                tokens = beamResult.tokens,
+                                tokenStrings = tokens,
+                                graph = graph,
+                            ),
+                            fullText = TextPostProcessor.process(rawText, trimTrailingPunctuation = false),
+                            metadata = model.ensureHintMetadata(),
+                        )
+                    return RecognitionResult(rawText, hints)
+                }
+                if (!collectHints) {
+                    // Reuse greedy tokens already computed with nonBlankMaxima pruning.
+                    return RecognitionResult(CtcDecoder.tokensToRawText(beamResult.tokens, tokens))
+                }
+                nonBlankMaxima = beamResult.nonBlankMaxima
             }
         }
 
         if (!collectHints) {
-            val ids = CtcDecoder.greedyTokens(logits, numOutFrames, vocabSize)
+            val ids = CtcDecoder.greedyTokens(logits, numOutFrames, vocabSize, nonBlankMaxima)
             return RecognitionResult(CtcDecoder.tokensToRawText(ids, tokens))
         }
 
-        val greedy = CtcDecoder.greedyAlignedTokens(logits, numOutFrames, vocabSize, tokens)
+        val greedy = CtcDecoder.greedyAlignedTokens(logits, numOutFrames, vocabSize, tokens, nonBlankMaxima)
         val rawText = CtcDecoder.tokensToRawText(greedy.ids, tokens)
         val hints =
             extractHintsSafely(
@@ -446,22 +507,31 @@ class SenseVoiceEngine(
         variant: VoiceModelVariant,
         numThreads: Int,
     ): LoadedModel {
-        lastUseAtMs = System.currentTimeMillis()
-        val wanted = LoadedKey(variant, numThreads)
+        val dir = VoiceModelManager.modelDir(context, variant)
+        val modelFile = File(dir, VoiceModelVariant.MODEL_FILE_NAME)
+        val tokensFile = File(dir, VoiceModelVariant.TOKENS_FILE_NAME)
+        if (!modelFile.exists() || !tokensFile.exists()) {
+            loaded?.close()
+            loaded = null
+            val reason = "model not installed"
+            _state.value = State.Failed(reason)
+            throw DecodeException(reason)
+        }
+
+        val wanted =
+            LoadedKey(
+                variant = variant,
+                numThreads = numThreads,
+                modelLastModified = modelFile.lastModified(),
+                modelLength = modelFile.length(),
+                tokensLastModified = tokensFile.lastModified(),
+                tokensLength = tokensFile.length(),
+            )
         loaded?.let { if (it.key == wanted) return it }
 
         loaded?.close()
         loaded = null
         _state.value = State.Loading
-
-        val dir = VoiceModelManager.modelDir(context, variant)
-        val modelFile = File(dir, VoiceModelVariant.MODEL_FILE_NAME)
-        val tokensFile = File(dir, VoiceModelVariant.TOKENS_FILE_NAME)
-        if (!modelFile.exists() || !tokensFile.exists()) {
-            val reason = "model not installed"
-            _state.value = State.Failed(reason)
-            throw DecodeException(reason)
-        }
 
         return try {
             val tokens = TokensLoader.load(tokensFile)
@@ -566,5 +636,22 @@ class SenseVoiceEngine(
 
     companion object {
         const val SAMPLE_RATE = 16_000
+
+        @Volatile
+        private var sharedInstance: SenseVoiceEngine? = null
+
+        /**
+         * Process-wide shared engine instance so `InputView` theme rebuilds and the settings
+         * recording test dialog never duplicate the ~228MB ONNX session in memory, and deleting
+         * or re-installing a model can unload it immediately.
+         */
+        fun shared(context: Context): SenseVoiceEngine = sharedInstance ?: synchronized(this) {
+            sharedInstance ?: SenseVoiceEngine(context.applicationContext).also { sharedInstance = it }
+        }
+
+        /** Best-effort unload of the shared instance if one was ever created. */
+        fun unloadSharedAsync() {
+            sharedInstance?.scheduleIdleUnload(0)
+        }
     }
 }

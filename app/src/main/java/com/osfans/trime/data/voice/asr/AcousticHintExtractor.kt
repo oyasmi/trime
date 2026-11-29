@@ -100,6 +100,9 @@ internal object AcousticHintExtractor {
 
     private const val SCAN_BLOCK = 256
 
+    /** Cap DP table to ~16 MB (ByteArray) so pathological utterances skip hints instead of OOMing. */
+    private const val MAX_ALIGN_CELLS = 16_000_000L
+
     private data class RawCandidate(
         val delta: Double,
         val id: Int,
@@ -166,6 +169,9 @@ internal object AcousticHintExtractor {
         if (tLen <= 0) return null
 
         val sLen = 2 * l + 1
+        val cellCount = tLen.toLong() * sLen.toLong()
+        if (cellCount <= 0L || cellCount > MAX_ALIGN_CELLS) return null
+
         val ext = IntArray(sLen)
         for (i in 0 until l) {
             val id = contentTokens[i]
@@ -175,7 +181,9 @@ internal object AcousticHintExtractor {
 
         var prevDp = DoubleArray(sLen) { Double.NEGATIVE_INFINITY }
         var currDp = DoubleArray(sLen)
-        val backptr = IntArray(tLen * sLen) { -1 }
+        // Store transition step delta in {0, 1, 2} (or -1 unset) instead of Int state index:
+        // cuts forced-alignment peak heap by 75% (e.g. 60 MB -> 15 MB on long utterances).
+        val backptrDelta = ByteArray(cellCount.toInt()) { -1 }
 
         val row0 = startFrame * vocabSize
         val b0 = logits.get(row0).toDouble()
@@ -193,17 +201,17 @@ internal object AcousticHintExtractor {
                 val emit = if ((u and 1) == 0) blankScore else logits.get(rowOffset + ext[u]).toDouble()
                 if (!emit.isFinite()) return null
                 var bestVal = prevDp[u]
-                var bestPrev = u
+                var bestDelta: Byte = 0
                 if (u >= 1 && prevDp[u - 1] > bestVal) {
                     bestVal = prevDp[u - 1]
-                    bestPrev = u - 1
+                    bestDelta = 1
                 }
                 if (u >= 2 && (u and 1) == 1 && ext[u] != ext[u - 2] && prevDp[u - 2] > bestVal) {
                     bestVal = prevDp[u - 2]
-                    bestPrev = u - 2
+                    bestDelta = 2
                 }
                 currDp[u] = bestVal + emit
-                backptr[bpRow + u] = bestPrev
+                backptrDelta[bpRow + u] = bestDelta
             }
             val tmp = prevDp
             prevDp = currDp
@@ -230,8 +238,9 @@ internal object AcousticHintExtractor {
                 }
             }
             if (t > 0) {
-                val prev = backptr[t * sLen + state]
-                if (prev < 0) return null
+                val delta = backptrDelta[t * sLen + state].toInt()
+                val prev = state - delta
+                if (delta < 0 || prev < 0) return null
                 state = prev
             }
         }

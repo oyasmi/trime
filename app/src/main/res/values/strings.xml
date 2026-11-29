@@ -342,4 +342,10 @@
     <string name="voice_toast_audio_failure">Couldn\'t access the microphone</string>
     <string name="voice_toast_engine_failure">Voice recognition failed</string>
     <string name="voice_toast_nothing_recognized">Didn\'t catch that</string>
+    <string name="voice_use_raw_text">Raw</string>
+    <string name="voice_cancel">Cancel</string>
+    <string name="voice_mic_permission">Microphone permission</string>
+    <string name="voice_mic_permission_granted">Granted</string>
+    <string name="voice_mic_permission_denied">Not granted (tap to grant)</string>
+    <string name="voice_mic_permission_go_settings">Please enable microphone permission in system settings</string>
 </resources>

@@ -111,4 +111,29 @@ class VocabularyReplacerTest :
             val input = "a".repeat(30) + "c"
             replacer.apply(input) shouldBe input
         }
+
+        "toStoredJson and parseText preserve colons, leading hash, and commas losslessly" {
+            val original =
+                VocabularyConfig(
+                    bias = VoiceVocabularyBias.STRONG,
+                    entries =
+                    listOf(
+                        VocabularyEntry("std::vector", listOf("标准向量", "vector")),
+                        VocabularyEntry("#define", listOf("井号define")),
+                        VocabularyEntry("16:9", emptyList()),
+                        VocabularyEntry("http://localhost:8080", listOf("本地服务")),
+                    ),
+                ).validated()
+
+            val stored = original.toStoredJson()
+            val reloaded = VocabularyConfig.parseText(stored, bias = VoiceVocabularyBias.STRONG)
+            reloaded shouldBe original
+        }
+
+        "cachedFor reuses replacer for equal vocabulary configs" {
+            val cfg = VocabularyConfig(entries = listOf(VocabularyEntry("Claude", listOf("克劳德"))))
+            val r1 = VocabularyReplacer.cachedFor(cfg)
+            val r2 = VocabularyReplacer.cachedFor(cfg.copy())
+            (r1 === r2) shouldBe true
+        }
     })

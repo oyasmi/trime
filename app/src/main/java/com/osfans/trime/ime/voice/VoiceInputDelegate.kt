@@ -11,7 +11,6 @@ import android.text.InputType
 import android.view.ContextThemeWrapper
 import android.view.inputmethod.EditorInfo
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.AppPrefs
 import com.osfans.trime.data.voice.AcousticHint
@@ -20,15 +19,21 @@ import com.osfans.trime.data.voice.VoiceCorrectionPrompt
 import com.osfans.trime.data.voice.VoiceModelManager
 import com.osfans.trime.data.voice.VoiceModelVariant
 import com.osfans.trime.data.voice.VoicePrefs
+import com.osfans.trime.data.voice.VoiceSecretStore
 import com.osfans.trime.data.voice.VoiceTriggerMode
 import com.osfans.trime.data.voice.llm.LlmConfig
 import com.osfans.trime.data.voice.llm.LlmCorrector
+import com.osfans.trime.data.voice.vocab.VocabularyConfig
+import com.osfans.trime.data.voice.vocab.VoiceVocabularyBias
 import com.osfans.trime.ime.broadcast.InputBroadcastReceiver
 import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.voice.ui.VoiceOverlayUi
 import com.osfans.trime.util.AppUtils
 import com.osfans.trime.util.toast
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.kodein.di.DI
 import org.kodein.di.DIAware
 import org.kodein.di.instance
@@ -53,11 +58,21 @@ class VoiceInputDelegate(
 
     private val prefs: VoicePrefs = AppPrefs.defaultInstance().voice
 
-    private val engine by lazy { SenseVoiceEngine(context.applicationContext) }
+    private val engine by lazy { SenseVoiceEngine.shared(context.applicationContext) }
     private val recorder by lazy { AudioRecorder() }
     private val audioFocus by lazy { AudioFocusGuard() }
     private val llmCorrector by lazy { LlmCorrector() }
-    private val overlay by lazy { VoiceOverlayUi(di) }
+    private val overlay by lazy {
+        VoiceOverlayUi(di).apply {
+            setActionCallbacks(
+                onCancel = { cancelHoldIfRunning() },
+                onUseRawText = { session?.skipCorrectionAndCommitRaw() },
+            )
+        }
+    }
+
+    /** Scoped to this `InputView` instance; cancelled in [dispose] on `onDetachedFromWindow`. */
+    private val delegateScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     /** The overlay's root view — added to `InputView`'s layout, see InputView.kt. */
     val root get() = overlay.root
@@ -66,43 +81,65 @@ class VoiceInputDelegate(
     fun refreshColors() = overlay.refreshColors()
 
     private var session: VoiceSession? = null
-    private var idleUnloadLoopStarted = false
     private var isPasswordField = false
     private var cancellingBySlide = false
+    private var activeSessionIsHold = false
+    private var inputViewVisible = true
+    private var editorGeneration = 0L
+    private var activeSessionEditorGen = 0L
+
+    private var cachedVocabRaw: String? = null
+    private var cachedVocabBias: VoiceVocabularyBias? = null
+    private var cachedVocabConfig: VocabularyConfig = VocabularyConfig.EMPTY
 
     override fun onStartInput(info: EditorInfo) {
-        // A new input session starting (new field, new app, keyboard reshown, …) always means
-        // any previous recording is stale — discard it. There's no separate onFinishInputView
-        // broadcast to hook (adding one would mean touching TrimeInputMethodService, outside
-        // this feature's allowed upstream-file budget; see doc/voice-input-implementation-plan.md
-        // §0.5), and in practice a user can't dismiss the keyboard while still physically holding
-        // the key down anyway.
+        editorGeneration++
+        inputViewVisible = true
         session?.cancel()
+        activeSessionIsHold = false
         isPasswordField = isPasswordInputType(info.inputType)
     }
 
-    fun isHolding(): Boolean = session?.isBusy() == true
+    /** Called from `TrimeInputMethodService.onFinishInputView` when the keyboard hides. */
+    fun onFinishInputView() {
+        editorGeneration++
+        inputViewVisible = false
+        session?.cancel()
+        activeSessionIsHold = false
+    }
 
-    /** `KeyView`'s long-press entry point (HOLD trigger mode only). */
-    fun startHold() {
-        if (prefs.triggerMode.getValue() != VoiceTriggerMode.HOLD) return
-        tryStart()
+    /** Called from `InputView.onDetachedFromWindow` when the view tree is torn down. */
+    fun dispose() {
+        editorGeneration++
+        inputViewVisible = false
+        session?.cancel()
+        activeSessionIsHold = false
+        delegateScope.cancel()
+    }
+
+    fun isHolding(): Boolean = activeSessionIsHold && session?.isRecording() == true
+
+    /** `KeyView`'s long-press entry point (HOLD trigger mode only). Returns true if recording started. */
+    fun startHold(): Boolean {
+        if (prefs.triggerMode.getValue() != VoiceTriggerMode.HOLD) return false
+        return tryStart(isHold = true)
     }
 
     /** Toolbar button / `KEYCODE_VOICE_ASSIST` entry point — always toggle semantics. */
     fun onVoiceActionTriggered(forceToggle: Boolean = false) {
         if (!forceToggle && prefs.triggerMode.getValue() == VoiceTriggerMode.HOLD) return
         val current = session
-        if (current != null && current.isBusy()) {
-            current.finishHold()
-        } else {
-            tryStart()
+        when {
+            current != null && current.isRecording() -> current.finishHold()
+            current != null && current.isBusy() -> context.toast(R.string.voice_toast_busy)
+            else -> tryStart(isHold = false)
         }
     }
 
     /** `KeyView.onMove` while holding — `y` is pixels relative to the key, negative = upward. */
     fun onHoldMove(y: Float) {
         val current = session ?: return
+        if (!activeSessionIsHold) return
         val enterPx = -context.dp(CANCEL_ENTER_DP)
         val exitPx = -context.dp(CANCEL_EXIT_DP)
         if (!cancellingBySlide && y < enterPx) {
@@ -116,45 +153,50 @@ class VoiceInputDelegate(
 
     /** `KeyView.onRelease` after a long press. */
     fun finishHold() {
+        activeSessionIsHold = false
         session?.finishHold()
     }
 
-    /** `KeyView.onCancel`, losing focus, hiding the keyboard, etc. */
+    /** `KeyView.onCancel`, losing focus, hiding the keyboard, strip cancel button, etc. */
     fun cancelHoldIfRunning() {
+        activeSessionIsHold = false
         session?.cancel()
     }
 
-    private fun tryStart() {
-        if (!prefs.enabled.getValue()) return
+    private fun tryStart(isHold: Boolean): Boolean {
+        if (!prefs.enabled.getValue()) return false
         if (isPasswordField) {
             context.toast(R.string.voice_toast_password_field)
-            return
+            return false
         }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             context.toast(R.string.voice_no_microphone_permission)
             AppUtils.launchMainToVoiceInput(context)
-            return
+            return false
         }
         val variant = prefs.modelVariant.getValue()
         if (!VoiceModelManager.isReady(context, variant)) {
             context.toast(R.string.voice_model_not_ready_error)
-            return
+            return false
         }
 
         val s = ensureSession()
         if (s.isBusy()) {
             context.toast(R.string.voice_toast_busy)
-            return
+            return false
         }
         cancellingBySlide = false
-        startIdleUnloadLoopIfNeeded()
-        s.start(buildConfig(variant))
+        activeSessionIsHold = isHold
+        activeSessionEditorGen = editorGeneration
+        val started = s.start(buildConfig(variant))
+        if (!started) activeSessionIsHold = false
+        return started
     }
 
     private fun ensureSession(): VoiceSession = session ?: VoiceSession(
-        scope = service.lifecycleScope,
+        scope = delegateScope,
         engine = engine,
         recorder = recorder,
         audioFocus = audioFocus,
@@ -165,7 +207,10 @@ class VoiceInputDelegate(
     ).also { session = it }
 
     private fun onStateChange(state: VoiceSessionState) {
-        overlay.render(state)
+        if (state !is VoiceSessionState.Recording) {
+            activeSessionIsHold = false
+        }
+        overlay.render(state, allowActions = !activeSessionIsHold)
         if (state is VoiceSessionState.Error) {
             val messageRes =
                 when (state.reason) {
@@ -178,25 +223,35 @@ class VoiceInputDelegate(
         }
     }
 
-    private fun startIdleUnloadLoopIfNeeded() {
-        if (idleUnloadLoopStarted) return
-        idleUnloadLoopStarted = true
-        service.lifecycleScope.launch {
-            engine.runIdleUnloadLoop { prefs.keepAliveMinutes.getValue() }
+    private fun cachedVocabulary(): VocabularyConfig {
+        val raw = prefs.vocabEntries.getValue()
+        val bias = prefs.vocabBias.getValue()
+        if (raw == cachedVocabRaw && bias == cachedVocabBias) {
+            return cachedVocabConfig
+        }
+        return VocabularyConfig.parseText(raw, bias).also {
+            cachedVocabRaw = raw
+            cachedVocabBias = bias
+            cachedVocabConfig = it
         }
     }
 
-    private fun buildConfig(variant: VoiceModelVariant) = VoiceSession.Config(
-        variant = variant,
-        language = prefs.language.getValue().code,
-        itn = prefs.itn.getValue(),
-        numThreads = prefs.numThreads.getValue(),
-        maxDurationMs = prefs.maxDurationSeconds.getValue() * 1000L,
-        trimTrailingPunct = prefs.trimTrailingPunct.getValue(),
-        llmEnabled = prefs.llmEnabled.getValue(),
-        unloadImmediatelyAfter = prefs.keepAliveMinutes.getValue() == 0,
-        vocabulary = prefs.vocabularyConfig(),
-    )
+    private fun buildConfig(variant: VoiceModelVariant): VoiceSession.Config {
+        val keepAlive = prefs.keepAliveMinutes.getValue()
+        val maxDurationSec = prefs.maxDurationSeconds.getValue().coerceIn(10, VoicePrefs.MAX_DURATION_LIMIT_SECONDS)
+        return VoiceSession.Config(
+            variant = variant,
+            language = prefs.language.getValue().code,
+            itn = prefs.itn.getValue(),
+            numThreads = prefs.numThreads.getValue(),
+            maxDurationMs = maxDurationSec * 1000L,
+            trimTrailingPunct = prefs.trimTrailingPunct.getValue(),
+            llmEnabled = prefs.llmEnabled.getValue(),
+            unloadImmediatelyAfter = keepAlive == 0,
+            vocabulary = cachedVocabulary(),
+            keepAliveMinutes = keepAlive,
+        )
+    }
 
     private suspend fun correct(
         text: String,
@@ -206,7 +261,7 @@ class VoiceInputDelegate(
         val config =
             LlmConfig(
                 baseUrl = prefs.llmBaseUrl.getValue(),
-                apiKey = prefs.llmApiKey.getValue(),
+                apiKey = VoiceSecretStore.getApiKey(context, prefs),
                 model = prefs.llmModel.getValue(),
                 temperature = prefs.llmTemperature,
                 maxTokens = LlmCorrector.DEFAULT_MAX_TOKENS,
@@ -217,6 +272,10 @@ class VoiceInputDelegate(
     }
 
     private fun commit(text: String) {
+        if (!inputViewVisible || editorGeneration != activeSessionEditorGen) {
+            return
+        }
+        service.postRimeJob { clearComposition() }
         service.commitText(text)
     }
 

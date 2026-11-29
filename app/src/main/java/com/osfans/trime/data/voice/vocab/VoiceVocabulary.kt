@@ -8,6 +8,9 @@ package com.osfans.trime.data.voice.vocab
 import androidx.annotation.StringRes
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.PreferenceDelegateEnum
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * Recognition hotword biasing strength (VOC-D5).
@@ -22,6 +25,7 @@ enum class VoiceVocabularyBias(
     STRONG(R.string.voice_vocab_bias_strong),
 }
 
+@Serializable
 data class VocabularyEntry(
     val term: String,
     val aliases: List<String> = emptyList(),
@@ -83,6 +87,13 @@ data class VocabularyConfig(
         }
     }
 
+    /**
+     * Lossless JSON serialization for preference storage so terms containing `:`, `：`, commas,
+     * or leading `#` (e.g. `std::vector`, `#define`, `16:9`) survive save/reload without
+     * colliding with the legacy line-based delimiter syntax.
+     */
+    fun toStoredJson(): String = if (entries.isEmpty()) "" else STORAGE_JSON.encodeToString(entries)
+
     companion object {
         const val MAX_ENTRIES = 200
         const val MAX_ALIASES_PER_ENTRY = 10
@@ -90,8 +101,11 @@ data class VocabularyConfig(
 
         val EMPTY = VocabularyConfig()
 
+        private val STORAGE_JSON = Json { ignoreUnknownKeys = true }
+
         /**
-         * Parses a user-editable multi-line vocabulary string:
+         * Parses stored vocabulary from either lossless JSON array format (produced by
+         * [toStoredJson]) or the legacy user-editable multi-line format:
          * - One entry per line
          * - `Term` or `Term: alias1, alias2` (also accepts fullwidth `：` and `、` / `，`)
          * - Blank lines and `#` comment lines are ignored
@@ -100,9 +114,16 @@ data class VocabularyConfig(
             raw: String,
             bias: VoiceVocabularyBias = VoiceVocabularyBias.STANDARD,
         ): VocabularyConfig {
-            if (raw.isBlank()) return VocabularyConfig(bias = bias, entries = emptyList())
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return VocabularyConfig(bias = bias, entries = emptyList())
+            if (trimmed.startsWith("[")) {
+                val decoded = runCatching { STORAGE_JSON.decodeFromString<List<VocabularyEntry>>(trimmed) }.getOrNull()
+                if (decoded != null) {
+                    return VocabularyConfig(bias = bias, entries = decoded).validated()
+                }
+            }
             val entries = ArrayList<VocabularyEntry>()
-            for (rawLine in raw.lineSequence()) {
+            for (rawLine in trimmed.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty() || line.startsWith("#")) continue
                 val colonIdx = line.indexOfFirst { it == ':' || it == '：' }

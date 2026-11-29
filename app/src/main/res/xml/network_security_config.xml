@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: 2015 - 2026 Rime community
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+<!--
+  Permits cleartext HTTP so users can point the optional AI correction feature at self-hosted
+  loopback / LAN endpoints (e.g. Ollama or LM Studio). Public-internet endpoints are still
+  strictly restricted to HTTPS in LlmEndpoint.resolve().
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

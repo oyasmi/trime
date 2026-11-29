@@ -11,8 +11,10 @@ import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.LifecycleCoroutineScope
 import com.osfans.trime.R
 import com.osfans.trime.data.voice.VoicePrefs
+import com.osfans.trime.data.voice.VoiceSecretStore
 import com.osfans.trime.data.voice.llm.LlmConfig
 import com.osfans.trime.data.voice.llm.LlmCorrector
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import splitties.dimensions.dp
 
@@ -36,6 +38,8 @@ object VoiceCorrectionTestDialog {
                 setPadding(pad, pad, pad, pad)
             }
 
+        var activeJob: Job? = null
+
         val dialog =
             AlertDialog
                 .Builder(context)
@@ -43,38 +47,48 @@ object VoiceCorrectionTestDialog {
                 .setView(resultView)
                 .setPositiveButton(R.string.voice_llm_test, null)
                 .setNegativeButton(android.R.string.cancel, null)
+                .setOnDismissListener { activeJob?.cancel() }
                 .create()
         dialog.show()
 
+        val testButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+
         fun runTest() {
+            if (activeJob?.isActive == true) return
+            testButton.isEnabled = false
             resultView.text = context.getString(R.string.voice_llm_test_running)
-            scope.launch {
-                val config =
-                    LlmConfig(
-                        baseUrl = prefs.llmBaseUrl.getValue(),
-                        apiKey = prefs.llmApiKey.getValue(),
-                        model = prefs.llmModel.getValue(),
-                        temperature = prefs.llmTemperature,
-                        maxTokens = LlmCorrector.DEFAULT_MAX_TOKENS,
-                        timeoutSeconds = prefs.llmTimeoutSeconds.getValue(),
-                        systemPrompt = promptProvider(),
-                    )
-                val startedAt = System.currentTimeMillis()
-                val result = LlmCorrector().test(config, sample)
-                val elapsedMs = System.currentTimeMillis() - startedAt
-                resultView.text =
-                    result.fold(
-                        onSuccess = { corrected ->
-                            "$corrected\n\n" + context.getString(R.string.voice_llm_test_elapsed_ms, elapsedMs)
-                        },
-                        onFailure = { error ->
-                            context.getString(R.string.voice_llm_test_error, error.message ?: error.toString())
-                        },
-                    )
-            }
+            activeJob =
+                scope.launch {
+                    try {
+                        val config =
+                            LlmConfig(
+                                baseUrl = prefs.llmBaseUrl.getValue(),
+                                apiKey = VoiceSecretStore.getApiKey(context, prefs),
+                                model = prefs.llmModel.getValue(),
+                                temperature = prefs.llmTemperature,
+                                maxTokens = LlmCorrector.DEFAULT_MAX_TOKENS,
+                                timeoutSeconds = prefs.llmTimeoutSeconds.getValue(),
+                                systemPrompt = promptProvider(),
+                            )
+                        val startedAt = System.currentTimeMillis()
+                        val result = LlmCorrector().test(config, sample)
+                        val elapsedMs = System.currentTimeMillis() - startedAt
+                        resultView.text =
+                            result.fold(
+                                onSuccess = { corrected ->
+                                    "$corrected\n\n" + context.getString(R.string.voice_llm_test_elapsed_ms, elapsedMs)
+                                },
+                                onFailure = { error ->
+                                    context.getString(R.string.voice_llm_test_error, error.message ?: error.toString())
+                                },
+                            )
+                    } finally {
+                        testButton.isEnabled = true
+                    }
+                }
         }
 
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { runTest() }
+        testButton.setOnClickListener { runTest() }
         runTest()
     }
 }

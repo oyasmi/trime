@@ -6,15 +6,25 @@
 package com.osfans.trime.data.voice.llm
 
 import com.osfans.trime.data.voice.AcousticHint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import timber.log.Timber
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class LlmConfig(
     val baseUrl: String,
@@ -41,6 +51,9 @@ class LlmCorrector {
     companion object {
         /** Not user-configurable — see doc/voice-input-design.md §7; matches voice-typer's default. */
         const val DEFAULT_MAX_TOKENS = 800
+
+        /** Hard cap on response body size so a misconfigured endpoint can never OOM the IME. */
+        private const val MAX_RESPONSE_BYTES = 256 * 1024
 
         /** Wraps the text to correct in tags, structurally separating it from the instructions. */
         private fun wrap(text: String): String = "<asr_text>\n$text\n</asr_text>"
@@ -163,6 +176,7 @@ class LlmCorrector {
     )
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun correct(
         config: LlmConfig,
@@ -171,13 +185,23 @@ class LlmCorrector {
         hints: List<AcousticHint> = emptyList(),
     ): String {
         if (config.baseUrl.isBlank() || config.model.isBlank()) return asrText
-        return withContext(Dispatchers.IO) {
-            try {
-                requestCorrection(config, asrText, glossary, hints)
-            } catch (t: Exception) {
-                Timber.w("AI correction failed (%s), falling back to ASR text", t.javaClass.simpleName)
+        val deadlineMs = config.timeoutSeconds.coerceAtLeast(1) * 1000L
+        return try {
+            val corrected =
+                withTimeoutOrNull(deadlineMs) {
+                    requestCorrection(config, asrText, glossary, hints)
+                }
+            if (corrected == null) {
+                Timber.w("AI correction timed out after %ds, falling back to ASR text", config.timeoutSeconds)
                 asrText
+            } else {
+                corrected
             }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Exception) {
+            Timber.w("AI correction failed (%s), falling back to ASR text", t.javaClass.simpleName)
+            asrText
         }
     }
 
@@ -185,15 +209,22 @@ class LlmCorrector {
     suspend fun test(
         config: LlmConfig,
         text: String,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            Result.success(requestCorrection(config, text, emptyList(), emptyList()))
+    ): Result<String> {
+        val deadlineMs = config.timeoutSeconds.coerceAtLeast(1) * 1000L
+        return try {
+            val corrected =
+                withTimeoutOrNull(deadlineMs) {
+                    requestCorrection(config, text, emptyList(), emptyList())
+                } ?: throw CorrectionException("request timed out after ${config.timeoutSeconds}s")
+            Result.success(corrected)
+        } catch (c: CancellationException) {
+            throw c
         } catch (t: Exception) {
             Result.failure(t)
         }
     }
 
-    private fun requestCorrection(
+    private suspend fun requestCorrection(
         config: LlmConfig,
         asrText: String,
         glossary: List<String>,
@@ -204,6 +235,9 @@ class LlmCorrector {
                 is LlmEndpoint.Result.Valid -> resolved.url
                 is LlmEndpoint.Result.Invalid -> throw CorrectionException("invalid base URL: ${resolved.reason}")
             }
+        if (config.model.isBlank()) {
+            throw CorrectionException("model is empty")
+        }
 
         val requestBody =
             ChatRequest(
@@ -223,26 +257,71 @@ class LlmCorrector {
                 },
             )
         val requestJson = json.encodeToString(requestBody)
+        val timeoutMs = config.timeoutSeconds.coerceAtLeast(1) * 1000
 
-        val connection = URI(endpoint).toURL().openConnection() as HttpURLConnection
-        connection.requestMethod = "POST"
-        connection.doOutput = true
-        connection.connectTimeout = config.timeoutSeconds * 1000
-        connection.readTimeout = config.timeoutSeconds * 1000
-        connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        if (config.apiKey.isNotBlank()) {
-            connection.setRequestProperty("Authorization", "Bearer ${config.apiKey}")
-        }
+        // Run blocking HttpURLConnection I/O via suspendCancellableCoroutine on an independent IO
+        // scope: HttpURLConnection.getResponseCode()/disconnect() share an internal monitor lock,
+        // so disconnecting off-thread lets caller cancellation and total deadlines complete
+        // immediately while still closing the underlying stream/socket promptly.
+        val body =
+            suspendCancellableCoroutine { cont ->
+                val connRef = AtomicReference<HttpURLConnection?>(null)
+                val streamRef = AtomicReference<InputStream?>(null)
 
-        connection.outputStream.use { it.write(requestJson.toByteArray(Charsets.UTF_8)) }
+                cont.invokeOnCancellation {
+                    ioScope.launch {
+                        runCatching { streamRef.getAndSet(null)?.close() }
+                        runCatching { connRef.get()?.disconnect() }
+                    }
+                }
 
-        val responseCode = connection.responseCode
-        if (responseCode !in 200..299) {
-            // Do not include raw errorBody in exception/logs: error responses may echo user text.
-            throw CorrectionException("HTTP $responseCode")
-        }
+                ioScope.launch {
+                    val connection =
+                        try {
+                            (URI(endpoint).toURL().openConnection() as HttpURLConnection).also {
+                                connRef.set(it)
+                                it.requestMethod = "POST"
+                                it.doOutput = true
+                                it.connectTimeout = timeoutMs
+                                it.readTimeout = timeoutMs
+                                it.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                                if (config.apiKey.isNotBlank()) {
+                                    it.setRequestProperty("Authorization", "Bearer ${config.apiKey}")
+                                }
+                            }
+                        } catch (t: Exception) {
+                            if (cont.isActive) cont.resumeWithException(t)
+                            return@launch
+                        }
 
-        val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    try {
+                        val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+                        connection.outputStream.use { it.write(requestJson.toByteArray(Charsets.UTF_8)) }
+
+                        val responseCode = connection.responseCode
+                        if (responseCode !in 200..299) {
+                            // Do not include raw errorBody in exception/logs: error responses may echo user text.
+                            throw CorrectionException("HTTP $responseCode")
+                        }
+
+                        val responseBody =
+                            connection.inputStream.use { input ->
+                                streamRef.set(input)
+                                try {
+                                    readBoundedUtf8(input, MAX_RESPONSE_BYTES, deadlineNanos)
+                                } finally {
+                                    streamRef.set(null)
+                                }
+                            }
+                        if (cont.isActive) cont.resume(responseBody)
+                    } catch (t: Exception) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    } finally {
+                        runCatching { connection.disconnect() }
+                    }
+                }
+            }
+
         val response =
             try {
                 json.decodeFromString<ChatResponse>(body)
@@ -256,5 +335,28 @@ class LlmCorrector {
         }
         return sanitizeResponse(choice.message?.content.orEmpty())
             ?: throw CorrectionException("empty or malformed response content")
+    }
+
+    private fun readBoundedUtf8(
+        input: InputStream,
+        maxBytes: Int,
+        deadlineNanos: Long,
+    ): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            if (System.nanoTime() > deadlineNanos) {
+                throw CorrectionException("response exceeded total deadline")
+            }
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw CorrectionException("response exceeded $maxBytes bytes")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 }

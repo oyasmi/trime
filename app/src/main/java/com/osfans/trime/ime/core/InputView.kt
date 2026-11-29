@@ -263,6 +263,13 @@ class InputView(
                 )
             }
 
+        inputBar.view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val targetHeight = voiceStripHeight
+            if (voice.root.layoutParams.height != targetHeight) {
+                voice.root.updateLayoutParams { height = targetHeight }
+            }
+        }
+
         updateWindowViewHeightJob =
             service.lifecycleScope.launch {
                 keyboardWindow.currentKeyboardHeight.collect {
@@ -403,11 +410,16 @@ class InputView(
     @RequiresApi(Build.VERSION_CODES.R)
     fun handleInlineSuggestions(response: InlineSuggestionsResponse): Boolean = inputBar.handleInlineSuggestions(response)
 
+    fun onFinishInputView() {
+        voice.onFinishInputView()
+    }
+
     override fun onDetachedFromWindow() {
         ViewCompat.setOnApplyWindowInsetsListener(this, null)
         // cancel the notification job and clear all broadcast receivers,
         // implies that InputView should not be attached again after detached.
         updateWindowViewHeightJob.cancel()
+        voice.dispose()
         popup.root.removeAllViews()
         broadcaster.clear()
         super.onDetachedFromWindow()

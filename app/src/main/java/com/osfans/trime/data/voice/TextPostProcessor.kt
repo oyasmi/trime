@@ -16,9 +16,9 @@ object TextPostProcessor {
     // Trailing punctuation across ASCII and common CJK punctuation.
     private val TRAILING_PUNCT_REGEX = Regex("[\\s。，、！？!?,.;；:：]+$")
 
-    // A CJK "word" character; used to decide whether a space between a CJK run and a non-CJK
-    // run should be dropped ("你好 世界" -> "你好世界") while leaving "AI Coding" untouched.
-    private val CJK_REGEX = Regex("[\\u4e00-\\u9fff\\u3400-\\u4dbf\\uff00-\\uffef]")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    private fun isCjkOrFullwidth(c: Char): Boolean = c in '\u4e00'..'\u9fff' || c in '\u3400'..'\u4dbf' || c in '\uff00'..'\uffef'
 
     /**
      * @param trimTrailingPunctuation corresponds to `voice__trim_trailing_punct`; off by default.
@@ -48,7 +48,7 @@ object TextPostProcessor {
      * while leaving spaces inside a non-CJK run alone (so "AI Coding" stays "AI Coding").
      */
     private fun collapseWhitespaceAroundCjk(text: String): String {
-        val collapsed = text.replace(Regex("\\s+"), " ")
+        val collapsed = text.replace(WHITESPACE_REGEX, " ")
         val sb = StringBuilder(collapsed.length)
         var i = 0
         while (i < collapsed.length) {
@@ -56,8 +56,8 @@ object TextPostProcessor {
             if (c == ' ') {
                 val prev = sb.lastOrNull()
                 val next = collapsed.getOrNull(i + 1)
-                val touchesCjk = (prev != null && CJK_REGEX.matches(prev.toString())) ||
-                    (next != null && CJK_REGEX.matches(next.toString()))
+                val touchesCjk = (prev != null && isCjkOrFullwidth(prev)) ||
+                    (next != null && isCjkOrFullwidth(next))
                 if (!touchesCjk) sb.append(c)
             } else {
                 sb.append(c)

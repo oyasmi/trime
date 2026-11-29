@@ -341,4 +341,10 @@
     <string name="voice_toast_audio_failure">无法访问麦克风</string>
     <string name="voice_toast_engine_failure">语音识别失败</string>
     <string name="voice_toast_nothing_recognized">没有听清</string>
+    <string name="voice_use_raw_text">原文</string>
+    <string name="voice_cancel">取消</string>
+    <string name="voice_mic_permission">麦克风权限</string>
+    <string name="voice_mic_permission_granted">已授权</string>
+    <string name="voice_mic_permission_denied">未授权（点击授权）</string>
+    <string name="voice_mic_permission_go_settings">请在系统设置中开启麦克风权限</string>
 </resources>

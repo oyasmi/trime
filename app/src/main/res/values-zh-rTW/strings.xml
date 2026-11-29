@@ -342,4 +342,10 @@
     <string name="voice_toast_audio_failure">無法存取麥克風</string>
     <string name="voice_toast_engine_failure">語音辨識失敗</string>
     <string name="voice_toast_nothing_recognized">沒有聽清楚</string>
+    <string name="voice_use_raw_text">原文</string>
+    <string name="voice_cancel">取消</string>
+    <string name="voice_mic_permission">麥克風權限</string>
+    <string name="voice_mic_permission_granted">已授權</string>
+    <string name="voice_mic_permission_denied">未授權（點擊授權）</string>
+    <string name="voice_mic_permission_go_settings">請在系統設定中開啟麥克風權限</string>
 </resources>

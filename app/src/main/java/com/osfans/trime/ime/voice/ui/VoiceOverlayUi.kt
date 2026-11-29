@@ -110,6 +110,33 @@ class VoiceOverlayUi(
             )
         }
 
+    private val useRawTextButton =
+        context.textView {
+            text = context.getString(R.string.voice_use_raw_text)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            isVisible = false
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { onUseRawText?.invoke() }
+        }
+
+    private val cancelButton =
+        context.imageView {
+            setImageResource(R.drawable.ic_baseline_close_24)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = context.getString(R.string.voice_cancel)
+            isVisible = false
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setOnClickListener { onCancel?.invoke() }
+        }
+
+    private val actionGroup =
+        context.horizontalLayout {
+            gravity = Gravity.CENTER_VERTICAL
+            add(useRawTextButton, lParams(wrapContent, wrapContent) { gravity = Gravity.CENTER_VERTICAL })
+            add(cancelButton, lParams(dp(ACTION_BUTTON_DP), dp(ACTION_BUTTON_DP)) { gravity = Gravity.CENTER_VERTICAL })
+        }
+
     val root =
         context.frameLayout {
             // INVISIBLE rather than GONE: this is a child of `keyboardView`, and toggling GONE
@@ -117,21 +144,34 @@ class VoiceOverlayUi(
             // down. INVISIBLE keeps the layout completely still — only drawing changes.
             isInvisible = true
             alpha = 0f
-            // Never make these true: "hold space to talk" needs the touch stream to keep
-            // reaching the KeyView underneath (doc/voice-input-design.md D7).
+            // Never make root clickable: "hold space to talk" needs the touch stream to keep
+            // reaching the KeyView underneath (doc/voice-input-design.md D7). Action buttons on
+            // the right edge are only shown when not holding a key (TOGGLE / Recognizing / Correcting).
             isClickable = false
             isFocusable = false
             // Only marks *this* view as unimportant; descendants (statusText's live region)
             // stay visible to accessibility services — that would be NO_HIDE_DESCENDANTS.
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(12), 0, dp(8), 0)
             add(content, lParams(wrapContent, wrapContent) { gravity = Gravity.CENTER })
+            add(actionGroup, lParams(wrapContent, wrapContent) { gravity = Gravity.CENTER_VERTICAL or Gravity.END })
         }
 
     private enum class Phase { LISTENING, CANCELLING, RECOGNIZING, CORRECTING }
 
     private var phase: Phase? = null
+    private var interactiveActions: Boolean = false
     private var shown = false
+    private var onCancel: (() -> Unit)? = null
+    private var onUseRawText: (() -> Unit)? = null
+
+    fun setActionCallbacks(
+        onCancel: () -> Unit,
+        onUseRawText: () -> Unit,
+    ) {
+        this.onCancel = onCancel
+        this.onUseRawText = onUseRawText
+    }
 
     @ColorInt private var accentColor = Color.WHITE
 
@@ -171,6 +211,8 @@ class VoiceOverlayUi(
 
         waveform.setWaveformColor(accentColor)
         spinner.indeterminateTintList = ColorStateList.valueOf(accentColor)
+        cancelButton.imageTintList = ColorStateList.valueOf(textColor)
+        useRawTextButton.setTextColor(accentColor)
     }
 
     private fun buildBackground(
@@ -244,7 +286,10 @@ class VoiceOverlayUi(
         @ColorInt background: Int,
     ): Int = if (ColorUtils.calculateLuminance(background) > 0.5) Color.BLACK else Color.WHITE
 
-    fun render(state: VoiceSessionState) {
+    fun render(
+        state: VoiceSessionState,
+        allowActions: Boolean = false,
+    ) {
         // Errors are surfaced as a Toast by the caller and are immediately followed by another
         // state (Idle, or — for Busy — the restored ongoing state), so the strip ignores them
         // entirely and keeps whatever it was showing. See doc/voice-input-design.md §9.
@@ -257,9 +302,9 @@ class VoiceOverlayUi(
                 // amplitude frame (~20fps), which is what made the waveform look frozen before.
                 if (show()) waveform.start()
                 if (state.cancelling) {
-                    applyPhase(Phase.CANCELLING)
+                    applyPhase(Phase.CANCELLING, allowActions = false)
                 } else {
-                    applyPhase(Phase.LISTENING)
+                    applyPhase(Phase.LISTENING, allowActions = allowActions)
                     waveform.updateAmplitude(state.amplitude)
                 }
             }
@@ -267,23 +312,27 @@ class VoiceOverlayUi(
             is VoiceSessionState.Recognizing -> {
                 show()
                 waveform.stop()
-                applyPhase(Phase.RECOGNIZING)
+                applyPhase(Phase.RECOGNIZING, allowActions = true)
             }
 
             is VoiceSessionState.Correcting -> {
                 show()
                 waveform.stop()
-                applyPhase(Phase.CORRECTING)
+                applyPhase(Phase.CORRECTING, allowActions = true)
             }
 
             is VoiceSessionState.Error -> Unit
         }
     }
 
-    /** Idempotent: does nothing when [phase] is already current, so it's safe to call per frame. */
-    private fun applyPhase(next: Phase) {
-        if (phase == next) return
+    /** Idempotent: does nothing when [phase] & [allowActions] are already current. */
+    private fun applyPhase(
+        next: Phase,
+        allowActions: Boolean = interactiveActions,
+    ) {
+        if (phase == next && interactiveActions == allowActions) return
         phase = next
+        interactiveActions = allowActions
 
         val warn = next == Phase.CANCELLING
         val foreground = if (warn) warningColor else accentColor
@@ -299,8 +348,14 @@ class VoiceOverlayUi(
         icon.imageTintList = ColorStateList.valueOf(foreground)
         spinner.isVisible = iconRes == null
 
-        waveform.isInvisible = next != Phase.LISTENING
+        // Collapse waveform when not actively listening so icon/spinner and statusText sit
+        // together instead of leaving a 90dp empty gap; `root` has fixed height/width so this
+        // never triggers a keyboard resize.
+        waveform.isVisible = next == Phase.LISTENING
         waveform.setWaveformColor(foreground)
+
+        cancelButton.isVisible = allowActions
+        useRawTextButton.isVisible = allowActions && next == Phase.CORRECTING
 
         statusText.setText(
             when (next) {
@@ -326,7 +381,7 @@ class VoiceOverlayUi(
             .alpha(1f)
             .translationY(0f)
             .setDuration(SHOW_DURATION_MS)
-            .setInterpolator(DecelerateInterpolator())
+            .setInterpolator(SHOW_INTERPOLATOR)
             .start()
         return true
     }
@@ -339,24 +394,31 @@ class VoiceOverlayUi(
             .animate()
             .alpha(0f)
             .setDuration(HIDE_DURATION_MS)
-            .setInterpolator(AccelerateInterpolator())
+            .setInterpolator(HIDE_INTERPOLATOR)
             .withEndAction {
                 // Guarded: a session that restarts inside the fade-out must not be hidden again.
                 if (!shown) {
                     root.isInvisible = true
                     waveform.stop()
+                    cancelButton.isVisible = false
+                    useRawTextButton.isVisible = false
                     phase = null
+                    interactiveActions = false
                 }
             }.start()
     }
 
     companion object {
         private const val ICON_DP = 16
+        private const val ACTION_BUTTON_DP = 32
         private const val WAVEFORM_WIDTH_DP = 72
         private const val WAVEFORM_HEIGHT_DP = 16
         private const val ENTER_OFFSET_DP = 4
         private const val SHOW_DURATION_MS = 120L
         private const val HIDE_DURATION_MS = 90L
+
+        private val SHOW_INTERPOLATOR = DecelerateInterpolator()
+        private val HIDE_INTERPOLATOR = AccelerateInterpolator()
 
         private const val OPAQUE_MASK = 0xFF000000.toInt()
         private const val WARNING_ON_LIGHT = 0xFFD93025.toInt()

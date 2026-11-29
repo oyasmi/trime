@@ -66,6 +66,8 @@ object VoiceModelManager {
         .getWorkInfosForUniqueWorkFlow(UNIQUE_WORK_NAME)
         .map { infos -> infos.lastOrNull() }
 
+    fun workTag(variant: VoiceModelVariant): String = "voice_model_variant:${variant.name}"
+
     /**
      * Full status: what's on disk, overlaid with what the download job is doing. An in-flight or
      * just-failed job wins over the disk answer — without this the settings screen sat on
@@ -78,12 +80,17 @@ object VoiceModelManager {
     ): VoiceModelState {
         val onDisk = status(context, variant)
         if (onDisk is VoiceModelState.Ready) return onDisk
-        return when (work?.state) {
+        val matchingWork = work?.takeIf { workTag(variant) in it.tags }
+        return when (matchingWork?.state) {
             WorkInfo.State.ENQUEUED -> VoiceModelState.Downloading(0)
 
             WorkInfo.State.RUNNING -> {
-                val percent = work.progress.getInt(VoiceModelDownloadWorker.KEY_PERCENT, 0)
-                val phase = work.progress.getInt(VoiceModelDownloadWorker.KEY_PHASE, VoiceModelDownloadWorker.PHASE_DOWNLOAD)
+                val percent = matchingWork.progress.getInt(VoiceModelDownloadWorker.KEY_PERCENT, 0)
+                val phase =
+                    matchingWork.progress.getInt(
+                        VoiceModelDownloadWorker.KEY_PHASE,
+                        VoiceModelDownloadWorker.PHASE_DOWNLOAD,
+                    )
                 if (phase == VoiceModelDownloadWorker.PHASE_EXTRACT) {
                     VoiceModelState.Extracting
                 } else {
@@ -93,14 +100,21 @@ object VoiceModelManager {
 
             WorkInfo.State.FAILED ->
                 VoiceModelState.Failed(
-                    work.outputData.getString(VoiceModelDownloadWorker.KEY_ERROR).orEmpty(),
+                    matchingWork.outputData.getString(VoiceModelDownloadWorker.KEY_ERROR).orEmpty(),
                 )
 
             else -> onDisk
         }
     }
 
-    fun isDownloading(work: WorkInfo?): Boolean = work?.state == WorkInfo.State.ENQUEUED || work?.state == WorkInfo.State.RUNNING
+    fun isDownloading(
+        work: WorkInfo?,
+        variant: VoiceModelVariant? = null,
+    ): Boolean {
+        if (work == null) return false
+        if (variant != null && workTag(variant) !in work.tags) return false
+        return work.state == WorkInfo.State.ENQUEUED || work.state == WorkInfo.State.RUNNING
+    }
 
     fun isReady(
         context: Context,
@@ -110,7 +124,10 @@ object VoiceModelManager {
     fun delete(
         context: Context,
         variant: VoiceModelVariant,
-    ): Boolean = modelDir(context, variant).deleteRecursively()
+    ): Boolean {
+        SenseVoiceEngine.unloadSharedAsync()
+        return modelDir(context, variant).deleteRecursively()
+    }
 
     /**
      * Extracts an already-downloaded/user-picked archive into place. Runs synchronously — call
@@ -127,6 +144,7 @@ object VoiceModelManager {
         val shaMismatch = sha256(archive) != variant.sha256
         val dir = modelDir(context, variant)
         VoiceModelArchive.extract(archive, dir)
+        SenseVoiceEngine.unloadSharedAsync()
         return ImportResult(shaMismatch)
     }
 
@@ -148,6 +166,7 @@ object VoiceModelManager {
     ) {
         val request =
             OneTimeWorkRequestBuilder<VoiceModelDownloadWorker>()
+                .addTag(workTag(variant))
                 .setConstraints(
                     Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
                 ).setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)

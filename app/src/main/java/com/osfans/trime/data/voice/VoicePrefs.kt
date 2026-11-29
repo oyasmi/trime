@@ -40,6 +40,9 @@ class VoicePrefs(
         const val LLM_TEMPERATURE_X10 = "voice__llm_temperature_x10"
         const val LLM_TIMEOUT_SECONDS = "voice__llm_timeout_seconds"
         const val LLM_PROMPT_OVERRIDE = "voice__llm_prompt_override"
+
+        /** Cap single-utterance recording length until VAD-based chunked decoding is added. */
+        const val MAX_DURATION_LIMIT_SECONDS = 120
     }
 
     /** Master switch. While off, no engine/thread/network is ever constructed (see G3). */
@@ -106,7 +109,7 @@ class VoicePrefs(
         MAX_DURATION_SECONDS,
         60,
         10,
-        300,
+        MAX_DURATION_LIMIT_SECONDS,
         "s",
         enableUiOn = { enabled.getValue() },
     )
@@ -146,8 +149,11 @@ class VoicePrefs(
 
     val llmBaseUrl = editText(R.string.voice_llm_base_url, LLM_BASE_URL, "") { llmSubEnabled() }
 
-    /** Stored in plain SharedPreferences (not encrypted) — see doc/voice-input-design.md §8.3. */
-    val llmApiKey = editText(R.string.voice_llm_api_key, LLM_API_KEY, "") { llmSubEnabled() }
+    /**
+     * Legacy slot migrated on first read into [VoiceSecretStore] (excluded from Android Auto Backup).
+     * Edited via a password-masked dialog in `VoiceInputSettingsFragment`.
+     */
+    val llmApiKey = string(R.string.voice_llm_api_key, LLM_API_KEY, "") { llmSubEnabled() }
 
     val llmModel = editText(R.string.voice_llm_model, LLM_MODEL, "gpt-4o-mini") { llmSubEnabled() }
 

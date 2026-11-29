@@ -58,6 +58,7 @@ internal object CtcPrefixBeamSearch {
     data class Result(
         val tokens: IntArray,
         val hotwordHits: Int,
+        val nonBlankMaxima: FloatArray? = null,
     )
 
     private const val SCAN_BLOCK = 256
@@ -69,6 +70,7 @@ internal object CtcPrefixBeamSearch {
         graph: ContextGraph,
         classes: TokenClasses,
         parameters: Parameters,
+        computeGreedyOnMiss: Boolean = true,
     ): Result {
         val search = Search(vocabSize, graph, classes, parameters)
         var frame = 0
@@ -109,7 +111,13 @@ internal object CtcPrefixBeamSearch {
             val result = search.best(beam)
             if (result.hotwordHits > 0) return result
         }
-        return Result(CtcDecoder.greedyTokens(logits, numFrames, vocabSize, nonBlankMaxima), 0)
+        val fallbackTokens =
+            if (computeGreedyOnMiss) {
+                CtcDecoder.greedyTokens(logits, numFrames, vocabSize, nonBlankMaxima)
+            } else {
+                IntArray(0)
+            }
+        return Result(fallbackTokens, 0, nonBlankMaxima)
     }
 
     private data class Hypothesis(
@@ -263,7 +271,7 @@ internal object CtcPrefixBeamSearch {
                 }
                 for (k in blockStart until blockEnd) {
                     val score = logits.get(rowOffset + k)
-                    if (score < floor || !admits(logits, rowOffset, k, peak)) continue
+                    if (score < floor || !classes.isRegular[k] || score.toDouble() - peak < -parameters.acousticGate) continue
                     if (topTokens.size == limit) {
                         if (score <= topScores[limit - 1]) continue
                         topTokens.removeAt(limit - 1)

@@ -45,9 +45,9 @@ internal class VocabularyReplacer(
     fun apply(text: String): String {
         if (isEmpty || text.isEmpty()) return text
         var current = HotwordCompiler.scalars(text)
-        repeat(MAX_ROUNDS) {
+        for (round in 0 until MAX_ROUNDS) {
             val next = applyOnce(current)
-            if (next.contentEquals(current)) return@repeat
+            if (next.contentEquals(current)) break
             current = next
         }
         val sb = StringBuilder(text.length)
@@ -292,6 +292,15 @@ internal class VocabularyReplacer(
     companion object {
         val EMPTY = VocabularyReplacer(VocabularyConfig.EMPTY)
         const val MAX_ROUNDS = 4
+
+        @Volatile
+        private var cachedPair: Pair<VocabularyConfig, VocabularyReplacer>? = null
+
+        fun cachedFor(vocabulary: VocabularyConfig): VocabularyReplacer {
+            if (vocabulary.entries.isEmpty()) return EMPTY
+            cachedPair?.let { (cfg, replacer) -> if (cfg == vocabulary) return replacer }
+            return VocabularyReplacer(vocabulary).also { cachedPair = vocabulary to it }
+        }
 
         private fun containsUnsafeTagChars(value: String): Boolean = value.any { it == '<' || it == '>' || it == '\n' || it == '\r' }
     }

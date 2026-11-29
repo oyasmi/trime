@@ -8,7 +8,11 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpServer
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.longs.shouldBeLessThan
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -236,6 +240,79 @@ class LlmCorrectorTest :
                 runBlocking {
                     val result = LlmCorrector().test(config(baseUrl), asrText)
                     result.isFailure shouldBe true
+                }
+            }
+        }
+
+        "enforces total deadline even when server trickles bytes faster than readTimeout" {
+            withServer(
+                { exchange ->
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        runCatching {
+                            out.write("""{"choices":[{"message":{"content":"""".toByteArray())
+                            out.flush()
+                            repeat(10) {
+                                Thread.sleep(300)
+                                out.write("慢".toByteArray())
+                                out.flush()
+                            }
+                            out.write(""""}]}""".toByteArray())
+                        }
+                    }
+                },
+            ) { baseUrl ->
+                runBlocking {
+                    val started = System.currentTimeMillis()
+                    val result = LlmCorrector().correct(config(baseUrl, timeoutSeconds = 1), asrText)
+                    val elapsed = System.currentTimeMillis() - started
+                    result shouldBe asrText
+                    elapsed shouldBeLessThan 2200L
+                }
+            }
+        }
+
+        "rethrows CancellationException and disconnects promptly when cancelled" {
+            withServer(
+                { exchange ->
+                    runCatching {
+                        Thread.sleep(5000)
+                        jsonResponse(exchange, 200, """{"choices":[{"message":{"content":"never"}}]}""")
+                    }
+                },
+            ) { baseUrl ->
+                runBlocking {
+                    var sawCancellation = false
+                    val job =
+                        launch {
+                            try {
+                                LlmCorrector().correct(config(baseUrl, timeoutSeconds = 10), asrText)
+                            } catch (c: CancellationException) {
+                                sawCancellation = true
+                                throw c
+                            }
+                        }
+                    delay(150)
+                    val cancelStart = System.currentTimeMillis()
+                    job.cancel()
+                    job.join()
+                    val cancelElapsed = System.currentTimeMillis() - cancelStart
+                    sawCancellation shouldBe true
+                    cancelElapsed shouldBeLessThan 1500L
+                }
+            }
+        }
+
+        "falls back to ASR text when response exceeds max size bound" {
+            withServer(
+                { exchange ->
+                    val huge = "a".repeat(300 * 1024)
+                    jsonResponse(exchange, 200, """{"choices":[{"message":{"content":"$huge"}}]}""")
+                },
+            ) { baseUrl ->
+                runBlocking {
+                    LlmCorrector().correct(config(baseUrl), asrText) shouldBe asrText
                 }
             }
         }

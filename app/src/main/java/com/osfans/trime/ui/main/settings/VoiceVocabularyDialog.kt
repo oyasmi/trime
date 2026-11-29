@@ -8,9 +8,11 @@ package com.osfans.trime.ui.main.settings
 import android.content.Context
 import android.graphics.Typeface
 import android.text.InputType
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -85,7 +87,7 @@ object VoiceVocabularyDialog {
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f),
                 )
                 // Spacer aligned with the row delete button
-                addView(View(context), LinearLayout.LayoutParams(dp(36), 1))
+                addView(View(context), LinearLayout.LayoutParams(dp(44), 1))
             }
         root.addView(headerRow)
         root.addView(makeDivider(context, alpha = 0.25f))
@@ -95,8 +97,20 @@ object VoiceVocabularyDialog {
                 orientation = LinearLayout.VERTICAL
             }
 
+        val maxScrollHeight =
+            (context.resources.displayMetrics.heightPixels * 0.42f)
+                .toInt()
+                .coerceIn(context.dp(160), context.dp(320))
         val scrollView =
-            ScrollView(context).apply {
+            object : ScrollView(context) {
+                override fun onMeasure(
+                    widthMeasureSpec: Int,
+                    heightMeasureSpec: Int,
+                ) {
+                    val capped = MeasureSpec.makeMeasureSpec(maxScrollHeight, MeasureSpec.AT_MOST)
+                    super.onMeasure(widthMeasureSpec, capped)
+                }
+            }.apply {
                 isFillViewport = false
                 addView(
                     rowsContainer,
@@ -105,8 +119,30 @@ object VoiceVocabularyDialog {
             }
         root.addView(
             scrollView,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(280)),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
+
+        val addButton =
+            Button(context, null, android.R.attr.borderlessButtonStyle).apply {
+                text = context.getString(R.string.voice_vocab_add_row)
+            }
+
+        fun updateAddButtonState() {
+            val atLimit = rows.size >= VocabularyConfig.MAX_ENTRIES
+            addButton.isEnabled = !atLimit
+            addButton.alpha = if (atLimit) 0.45f else 1f
+            addButton.text =
+                if (atLimit) {
+                    "${context.getString(R.string.voice_vocab_add_row)} (${rows.size}/${VocabularyConfig.MAX_ENTRIES})"
+                } else {
+                    context.getString(R.string.voice_vocab_add_row)
+                }
+        }
+
+        val rippleAttr =
+            TypedValue().also {
+                context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, it, true)
+            }.resourceId
 
         fun addRow(
             term: String = "",
@@ -130,6 +166,7 @@ object VoiceVocabularyDialog {
                     hint = context.getString(R.string.voice_vocab_term_hint)
                     textSize = 14f
                     isSingleLine = true
+                    imeOptions = EditorInfo.IME_ACTION_NEXT
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 }
             val aliasesInput =
@@ -138,6 +175,7 @@ object VoiceVocabularyDialog {
                     hint = context.getString(R.string.voice_vocab_aliases_hint)
                     textSize = 14f
                     isSingleLine = true
+                    imeOptions = EditorInfo.IME_ACTION_DONE
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 }
 
@@ -149,10 +187,12 @@ object VoiceVocabularyDialog {
                     textSize = 16f
                     gravity = Gravity.CENTER
                     alpha = 0.7f
+                    if (rippleAttr != 0) setBackgroundResource(rippleAttr)
                     contentDescription = context.getString(R.string.voice_vocab_delete_row)
                     setOnClickListener {
                         rows.remove(holder)
                         rowsContainer.removeView(rowWrapper)
+                        updateAddButtonState()
                     }
                 }
 
@@ -168,7 +208,7 @@ object VoiceVocabularyDialog {
             )
             rowLayout.addView(
                 deleteBtn,
-                LinearLayout.LayoutParams(context.dp(36), context.dp(36)),
+                LinearLayout.LayoutParams(context.dp(44), context.dp(44)),
             )
 
             rowWrapper.addView(rowLayout)
@@ -176,6 +216,7 @@ object VoiceVocabularyDialog {
 
             rows.add(holder)
             rowsContainer.addView(rowWrapper)
+            updateAddButtonState()
 
             if (requestFocus) {
                 scrollView.post {
@@ -193,15 +234,11 @@ object VoiceVocabularyDialog {
             }
         }
 
-        val addButton =
-            Button(context, null, android.R.attr.borderlessButtonStyle).apply {
-                text = context.getString(R.string.voice_vocab_add_row)
-                setOnClickListener {
-                    if (rows.size < VocabularyConfig.MAX_ENTRIES) {
-                        addRow(requestFocus = true)
-                    }
-                }
+        addButton.setOnClickListener {
+            if (rows.size < VocabularyConfig.MAX_ENTRIES) {
+                addRow(requestFocus = true)
             }
+        }
         root.addView(
             addButton,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -228,7 +265,7 @@ object VoiceVocabularyDialog {
                         VocabularyEntry(term, aliases)
                     }
                 val validated = VocabularyConfig(bias = prefs.vocabBias.getValue(), entries = entries).validated()
-                prefs.vocabEntries.setValue(validated.toText())
+                prefs.vocabEntries.setValue(validated.toStoredJson())
                 onSaved()
             }.setNegativeButton(android.R.string.cancel, null)
             .show()

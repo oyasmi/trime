@@ -48,6 +48,14 @@ class KeyView(
         voicePrefs.enabled.getValue() &&
         voicePrefs.triggerMode.getValue() == VoiceTriggerMode.HOLD
 
+    /**
+     * True only while *this* KeyView owns an active hold-to-talk long-press gesture. Keeping this
+     * per-key prevents unrelated keys (e.g. Backspace repeat, slide cursor, or popup keys during
+     * Recognizing/Correcting/TOGGLE recording) from hijacking or cancelling a voice session.
+     */
+    private var voiceHoldConsumed = false
+    private var voiceHoldingThisKey = false
+
     private val deletedTextBuffer = ArrayDeque<String>()
 
     private var keyPressed = false
@@ -97,8 +105,12 @@ class KeyView(
 
         onRelease = { behavior, isFromLongPress ->
             Timber.d("KeyView release: label=${key.getLabel()}, behavior=$behavior, fromLongPress=$isFromLongPress")
-            if (isFromLongPress && keyboardActionListener.voiceInput.isHolding()) {
-                keyboardActionListener.voiceInput.finishHold()
+            if (isFromLongPress && voiceHoldConsumed) {
+                if (voiceHoldingThisKey) {
+                    keyboardActionListener.voiceInput.finishHold()
+                }
+                voiceHoldConsumed = false
+                voiceHoldingThisKey = false
                 setPressedState(false)
                 dismissPopupPreview()
             } else if (isFromLongPress) {
@@ -169,7 +181,12 @@ class KeyView(
         onLongClick = {
             val longPressAction = key.getAction(KeyBehavior.LONG_CLICK)
             if (isVoiceHoldAction(longPressAction)) {
-                keyboardActionListener.voiceInput.startHold()
+                dismissPopupPreview()
+                voiceHoldConsumed = true
+                voiceHoldingThisKey = keyboardActionListener.voiceInput.startHold()
+                if (!voiceHoldingThisKey) {
+                    setPressedState(false)
+                }
             } else if (key.popup.isNotEmpty()) {
                 dismissPopupPreview()
                 showPopupKeyboard()
@@ -183,15 +200,19 @@ class KeyView(
         }
 
         onMove = { x, y, isLongPress ->
-            if (isLongPress && keyboardActionListener.voiceInput.isHolding()) {
+            if (isLongPress && voiceHoldingThisKey) {
                 keyboardActionListener.voiceInput.onHoldMove(y)
-            } else if (isLongPress && hasPopup) {
+            } else if (isLongPress && hasPopup && !voiceHoldConsumed) {
                 popup.listener.onPopupAction(PopupAction.ChangeFocusAction(id, x, y))
             }
         }
 
         onCancel = {
-            keyboardActionListener.voiceInput.cancelHoldIfRunning()
+            if (voiceHoldingThisKey) {
+                keyboardActionListener.voiceInput.cancelHoldIfRunning()
+            }
+            voiceHoldConsumed = false
+            voiceHoldingThisKey = false
             deletedTextBuffer.clear()
             setPressedState(false)
             dismissPopupPreview()

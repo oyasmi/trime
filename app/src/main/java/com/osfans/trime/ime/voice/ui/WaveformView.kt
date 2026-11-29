@@ -12,6 +12,7 @@ import android.graphics.Paint
 import android.view.View
 import androidx.annotation.ColorInt
 import splitties.dimensions.dp
+import kotlin.math.log10
 import kotlin.math.max
 
 /**
@@ -39,6 +40,9 @@ class WaveformView(
         }
     private val barWidthPx = dp(2.5f)
     private val barGapPx = dp(2).toFloat()
+    private val minBarHeightPx = dp(1).toFloat()
+    private val verticalPaddingPx = dp(1).toFloat()
+    private val barRadiusPx = barWidthPx / 2f
 
     fun setWaveformColor(
         @ColorInt color: Int,
@@ -62,7 +66,18 @@ class WaveformView(
 
     fun updateAmplitude(amplitude: Float) {
         if (!running) return
-        history[writeIndex] = amplitude.coerceIn(0f, 1f)
+        // Normal speech PCM16 RMS sits around 0.01..0.15; map through a perceptual dB curve
+        // (-48 dB .. -6 dB -> 0..1) so conversational speech drives vivid bar motion instead of
+        // hugging the 1dp floor.
+        val clamped = amplitude.coerceIn(0f, 1f)
+        val visual =
+            if (clamped <= 1e-4f) {
+                0f
+            } else {
+                val db = 20f * log10(clamped)
+                ((db + 48f) / 42f).coerceIn(0f, 1f)
+            }
+        history[writeIndex] = visual
         writeIndex = (writeIndex + 1) % barCount
         invalidate()
     }
@@ -71,10 +86,7 @@ class WaveformView(
         super.onDraw(canvas)
         if (!running) return
         val centerY = height / 2f
-        // Both are half-heights: a bar spans centerY ± value. The old dp(4) headroom was
-        // sized for a full-screen overlay; in a 16dp slot it flattens the waveform to 8dp.
-        val minBarHeight = dp(1).toFloat()
-        val maxBarHeight = height / 2f - dp(1)
+        val maxBarHeight = (height / 2f - verticalPaddingPx).coerceAtLeast(minBarHeightPx)
         val step = barWidthPx + barGapPx
         val totalWidth = barCount * step - barGapPx
         var x = (width - totalWidth) / 2f
@@ -83,15 +95,14 @@ class WaveformView(
             // Oldest sample is at writeIndex (about to be overwritten next); draw left-to-right
             // from oldest to newest so bars appear to scroll in from the right.
             val amplitude = history[(writeIndex + i) % barCount]
-            val barHeight = max(minBarHeight, amplitude * maxBarHeight)
-            val radius = barWidthPx / 2f
+            val barHeight = max(minBarHeightPx, amplitude * maxBarHeight)
             canvas.drawRoundRect(
                 x,
                 centerY - barHeight,
                 x + barWidthPx,
                 centerY + barHeight,
-                radius,
-                radius,
+                barRadiusPx,
+                barRadiusPx,
                 barPaint,
             )
             x += step

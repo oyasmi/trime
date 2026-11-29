@@ -75,10 +75,27 @@ private class FakeEngine(
 ) : RecognitionEngine {
     var unloadCount = 0
         private set
+    var preloadCount = 0
+        private set
+    var scheduledIdleMinutes: Int? = null
+        private set
     var decodeCount = 0
         private set
     var decodeWithHintsCount = 0
         private set
+
+    override suspend fun preload(
+        variant: VoiceModelVariant,
+        language: String,
+        itn: Boolean,
+        numThreads: Int,
+    ) {
+        preloadCount++
+    }
+
+    override fun scheduleIdleUnload(minutes: Int) {
+        scheduledIdleMinutes = minutes
+    }
 
     override suspend fun decode(
         samples: FloatArray,
@@ -482,6 +499,128 @@ class VoiceSessionTest :
                 }
             } finally {
                 dispatcher.close()
+            }
+        }
+
+        "cancelling during Recognizing does not emit an Error state" {
+            runBlocking {
+                val gate = Mutex(locked = true)
+                val decodeStarted = Mutex(locked = true)
+                val blockingEngine =
+                    object : RecognitionEngine {
+                        override suspend fun decode(
+                            samples: FloatArray,
+                            variant: VoiceModelVariant,
+                            language: String,
+                            itn: Boolean,
+                            numThreads: Int,
+                            vocabulary: VocabularyConfig,
+                        ): String {
+                            decodeStarted.unlock()
+                            gate.withLock {}
+                            return "too late"
+                        }
+
+                        override suspend fun unloadNow() = Unit
+                    }
+                val states = mutableListOf<VoiceSessionState>()
+                val results = mutableListOf<String>()
+                val session =
+                    VoiceSession(
+                        scope = this,
+                        engine = blockingEngine,
+                        recorder = FakeRecorder(samplesFor(1500)),
+                        audioFocus = FakeAudioFocus(),
+                        correct = { text, _, _ -> text },
+                        onStateChange = { states += it },
+                        onResult = { results += it },
+                        onMaxDurationReached = {},
+                    )
+
+                session.start(defaultConfig())
+                decodeStarted.withLock {}
+                session.cancel()
+                kotlinx.coroutines.delay(50)
+
+                states.any { it is VoiceSessionState.Error } shouldBe false
+                results shouldBe emptyList()
+                gate.unlock()
+            }
+        }
+
+        "skipCorrectionAndCommitRaw cancels LLM wait and commits raw ASR text immediately" {
+            runBlocking {
+                val llmGate = Mutex(locked = true)
+                val llmStarted = Mutex(locked = true)
+                val results = mutableListOf<String>()
+                val states = mutableListOf<VoiceSessionState>()
+                val session =
+                    VoiceSession(
+                        scope = this,
+                        engine = FakeEngine(resultText = "原始识别文本"),
+                        recorder = FakeRecorder(samplesFor(1500)),
+                        audioFocus = FakeAudioFocus(),
+                        correct = { text, _, _ ->
+                            llmStarted.unlock()
+                            llmGate.withLock {}
+                            "AI修正后文本"
+                        },
+                        onStateChange = { states += it },
+                        onResult = { results += it },
+                        onMaxDurationReached = {},
+                    )
+
+                session.start(defaultConfig(llmEnabled = true))
+                llmStarted.withLock {}
+                session.skipCorrectionAndCommitRaw()
+
+                results shouldBe listOf("原始识别文本")
+                states.last() shouldBe VoiceSessionState.Idle
+                llmGate.unlock()
+            }
+        }
+
+        "background preload runs during recording after debounce delay" {
+            runBlocking {
+                val recordGate = Mutex(locked = true)
+                val engine = FakeEngine(resultText = "预加载测试")
+                val delayedRecorder =
+                    object : VoiceRecorder {
+                        override fun requestStop() {
+                            if (recordGate.isLocked) recordGate.unlock()
+                        }
+
+                        override suspend fun record(
+                            maxDurationMs: Long,
+                            onFirstSample: () -> Unit,
+                            onAmplitude: (Float) -> Unit,
+                        ): FloatArray {
+                            onFirstSample()
+                            recordGate.withLock {}
+                            return samplesFor(1000)
+                        }
+                    }
+                val results = mutableListOf<String>()
+                val session =
+                    VoiceSession(
+                        scope = this,
+                        engine = engine,
+                        recorder = delayedRecorder,
+                        audioFocus = FakeAudioFocus(),
+                        correct = { text, _, _ -> text },
+                        onStateChange = {},
+                        onResult = { results += it },
+                        onMaxDurationReached = {},
+                    )
+
+                session.start(defaultConfig())
+                awaitUntil { engine.preloadCount > 0 }
+                engine.preloadCount shouldBe 1
+
+                session.finishHold()
+                awaitUntil { results.isNotEmpty() }
+                results shouldBe listOf("预加载测试")
+                engine.scheduledIdleMinutes shouldBe 5
             }
         }
     })

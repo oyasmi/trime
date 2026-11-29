@@ -9,7 +9,7 @@ import androidx.annotation.StringRes
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.PreferenceDelegateEnum
 
-/** Recognition language, passed straight through to sherpa-onnx's SenseVoice `language` field. */
+/** Recognition language passed to SenseVoice's `language` input tensor. */
 enum class VoiceLanguage(
     @StringRes override val stringRes: Int,
     val code: String,

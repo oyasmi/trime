@@ -13,37 +13,38 @@ import com.osfans.trime.R
 import com.osfans.trime.data.voice.VoiceModelManager
 import com.osfans.trime.data.voice.VoiceModelState
 import com.osfans.trime.data.voice.VoicePrefs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 /**
- * Minimal model management dialog: start a download for the currently-selected model variant,
- * cancel one that's running, or delete the one that's installed. (Local-file import isn't
- * implemented yet — that needs a SAF `ActivityResultLauncher` registered on the hosting Fragment,
- * not a standalone dialog; see doc/voice-input-implementation-plan.md T2.)
+ * Model management dialog: start a download for the currently-selected model variant, cancel one
+ * that's running, or delete (with confirmation) the one that's installed. Live-updates its status
+ * text while open as WorkManager progress ticks.
  */
 object VoiceModelDialog {
     fun show(
+        scope: CoroutineScope,
         context: Context,
         prefs: VoicePrefs,
-        work: WorkInfo?,
+        initialWork: WorkInfo?,
         onChanged: () -> Unit,
     ) {
         val variant = prefs.modelVariant.getValue()
-        val state = VoiceModelManager.statusOf(context, variant, work)
+        val initialState = VoiceModelManager.statusOf(context, variant, initialWork)
 
         val builder =
             AlertDialog
                 .Builder(context)
                 .setTitle(R.string.voice_model)
-                .setMessage(describeStatus(context, state))
+                .setMessage(describeStatus(context, initialState))
 
         when {
-            state is VoiceModelState.Ready ->
+            initialState is VoiceModelState.Ready ->
                 builder.setNegativeButton(R.string.voice_model_delete) { _, _ ->
-                    VoiceModelManager.delete(context, variant)
-                    onChanged()
+                    confirmDelete(context, variant, onChanged)
                 }
 
-            VoiceModelManager.isDownloading(work) ->
+            VoiceModelManager.isDownloading(initialWork, variant) ->
                 builder.setNegativeButton(R.string.voice_model_download_cancel) { _, _ ->
                     VoiceModelManager.cancelDownload(context)
                     onChanged()
@@ -51,7 +52,7 @@ object VoiceModelDialog {
 
             else -> {
                 val label =
-                    if (state is VoiceModelState.Failed) {
+                    if (initialState is VoiceModelState.Failed) {
                         R.string.voice_model_download_retry
                     } else {
                         R.string.voice_model_download
@@ -66,7 +67,34 @@ object VoiceModelDialog {
             }
         }
         builder.setNeutralButton(android.R.string.cancel, null)
-        builder.show()
+
+        val dialog = builder.create()
+        val observeJob =
+            scope.launch {
+                VoiceModelManager.workInfoFlow(context).collect { work ->
+                    if (!dialog.isShowing) return@collect
+                    val latest = VoiceModelManager.statusOf(context, variant, work)
+                    dialog.setMessage(describeStatus(context, latest))
+                }
+            }
+        dialog.setOnDismissListener { observeJob.cancel() }
+        dialog.show()
+    }
+
+    private fun confirmDelete(
+        context: Context,
+        variant: com.osfans.trime.data.voice.VoiceModelVariant,
+        onChanged: () -> Unit,
+    ) {
+        AlertDialog
+            .Builder(context)
+            .setTitle(R.string.voice_model_delete_confirm_title)
+            .setMessage(R.string.voice_model_delete_confirm_message)
+            .setPositiveButton(R.string.voice_model_delete) { _, _ ->
+                VoiceModelManager.delete(context, variant)
+                onChanged()
+            }.setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     fun describeStatus(
